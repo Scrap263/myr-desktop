@@ -1,324 +1,197 @@
 <div align="center">
 
-# Tyr
+# Tyr Desktop — Личный порядок
 
-**Приложение для Windows и Linux:** [Личный порядок — запуск, возможности и проверки](desktop/README.md).
-В Windows откройте `TyrDesktop.exe` из готовой сборки. Для запуска из исходников установите Python 3.12 x64 и откройте `desktop\run.cmd`.
-Отдельное Qt-приложение с рекомендациями пользовательских папок, локальным ML,
-чтением PDF/DOCX/TXT, подтверждением перемещений и журналом отмены.
-Исходный Rust CLI ниже сохранён; desktop-модуль не запускает его как backend.
+**Локальный умный органайзер документов для Windows и Linux с машинным обучением, поиском по смыслу и безопасной отменой операций.**
 
-**A blazingly fast, local file organizer with extension categorization, filename similarity matching, and ML-powered content clustering.**
+[![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](desktop/pyproject.toml)
+[![PySide6](https://img.shields.io/badge/UI-Qt%20%2F%20PySide6-41CD52?style=for-the-badge&logo=qt&logoColor=white)](desktop/tyr_desktop/app.py)
+[![Rust CLI](https://img.shields.io/badge/Rust%20CLI-0.4.7-000000?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey?style=for-the-badge)](#быстрый-старт)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-yellow.svg?style=for-the-badge)](LICENSE)
 
-[![Rust](https://img.shields.io/badge/rust-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL3-yellow.svg?style=for-the-badge)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey?style=for-the-badge)](https://github.com/Nurysso/tyr)
-[![Version](https://img.shields.io/badge/version-0.4.7-blue.svg?style=for-the-badge)](Cargo.toml)
-
-[Features](#features) · [Modes](#modes-of-operation) · [Installation](#installation) · [Usage](#usage) · [Configuration](#configuration) · [Documentation](#documentation)
-
----
-
-<img src="https://raw.githubusercontent.com/Nurysso/Hermes/main/kondo/kondo.gif" alt="Tyr Demo" width="100%" style="border-radius: 10px; box-shadow: 0 4px 8px rgba(0,0,0,0.2);"/>
+[Возможности](#возможности) · [Быстрый старт](#быстрый-старт) · [Демо-режим](#проверка-на-демо-данных) · [Как работает ML](#как-работает-ml) · [Безопасность](#безопасность-данных-и-файлов) · [Rust CLI](#исходный-rust-cli-tyr)
 
 </div>
 
-## What is Tyr?
+---
 
-**Tyr** is a modern, high-performance command-line and terminal UI file organizer built in Rust. It eliminates folder clutter instantly by intelligently organizing files using one of three dedicated engines:
+## Что это за проект
 
-1. **Category (Extension) Mode (`-c`)** — Organizes files into sensible folders (`Images/`, `Documents/`, `Code/`, `Videos/`, etc.) based on customizable extension mappings.
-2. **Filename Similarity Mode (`-f`)** — Uses a hybrid of **Levenshtein edit-distance** and **Jaccard token overlap** to group related files (e.g., `contract_v1.pdf`, `contract_v2.docx`, `contract_final.pdf`, `contract_scan.jpg`) together, regardless of their extensions.
-3. **Intelligent ML Mode (`-i`)** — Extracts TF-IDF content vectors from text files combined with character n-gram filename features, running **K-Means++ clustering** to group files by actual semantic topic and context.
+**Tyr Desktop («Личный порядок»)** — настольное приложение на Qt/PySide6, которое читает содержимое ваших документов (`PDF`, `DOCX`, `TXT`, `Markdown`), учится на уже разложенных папках и предлагает, куда переместить новые файлы — **без автоматических перемещений без вашего подтверждения**.
 
-Everything runs **100% locally and offline**. No telemetry, no cloud dependencies.
+Всё работает **100% локально на вашем компьютере**: тексты документов никуда не отправляются.
+
+Репозиторий также включает исходный высокопроизводительный консольный органайзер **Tyr** на Rust ([src/](src/)), сохранённый и доработанный как отдельный CLI/TUI-инструмент (desktop-приложение работает независимо и не запускает Rust-бинарник).
 
 ---
 
-## Features
+## Возможности
 
-- ⚡ **Blazingly Fast Parallelism** — Powered by [Rayon](https://github.com/rayon-rs/rayon) for multi-threaded scanning, feature extraction, and clustering across all CPU cores.
-- 🎨 **Beautiful Terminal UI** — Rich interactive TUI built with [Ratatui](https://github.com/ratatui/ratatui) and [Crossterm](https://github.com/crossterm-rs/crossterm), featuring live progress bars, category breakdown bar charts, and scrollable previews.
-- 🤖 **Multiple Organization Engines** — Choose between deterministic extension grouping, fuzzy filename similarity, or content-aware TF-IDF K-Means clustering.
-- 🛡️ **Safe by Default** — Built-in conflict resolution (auto-renames duplicates `_1`, `_2`, ... up to 999 variations without data loss) and non-destructive dry-run previews.
-- 🚀 **Lazy Directory Management** — Creates destination directories on demand with in-memory caching to minimize filesystem syscalls.
-- 🤖 **Headless / Automation Ready (`-nui`)** — Run headlessly in scripts, CI pipelines, or cron jobs without launching the TUI.
-- ⚙️ **Fully Configurable** — Unified TOML configuration located at `~/.config/tyr/tyr.toml` (or `%APPDATA%\tyr\tyr.toml` on Windows).
-
----
-
-## Modes of Operation
-
-| Mode                    | Flag                | Description                                                     | Best For                                                       |
-| :---------------------- | :------------------ | :-------------------------------------------------------------- | :------------------------------------------------------------- |
-| **Categorize**          | `-c, --categorize`  | Sorts files into predefined folders based on extension mappings | Downloads folders, desktop cleanups, general sorting           |
-| **Filename Similarity** | `-f, --filename`    | Groups files using Levenshtein distance + Jaccard tokenization  | Versioned documents, photo shoot batches, sequential files     |
-| **Intelligent ML**      | `-i, --intelligent` | Clusters files via TF-IDF content analysis + K-Means++          | Code repositories, research papers, markdown notes, text dumps |
-| **Headless**            | `-nui, --no-ui`     | Runs any mode without launching the interactive TUI             | Automation, scripts, background jobs                           |
+- **Умные рекомендации папок** — гибридный локальный ML (символьный + словесный TF-IDF, учёт имени файла и прототипов папок) с опциональной нейросетью `multilingual-e5-small`.
+- **Честный отказ при неуверенности** — если сходство низкое или нет явного лидера, файл получает статус **«Нужен выбор»** без автовыбора.
+- **Прозрачные объяснения** — для каждого документа показываются похожие файлы-примеры и фрагмент текста.
+- **Поиск по содержимому и смыслу (`Ctrl+F`)** — ищите документы по смыслу или фразам внутри текста; пути в поиске обновляются сразу после перемещения.
+- **Безопасный перенос и журнал отмены** — проверка SHA-256, защита от перезаписи, восстановление после сбоев и откат любого переноса (с опцией забыть ошибочно запомненную папку).
+- **Управление памятью и кэшем** — просмотр/удаление запомненных решений пользователя и очистка локальной базы кэша и эмбеддингов прямо из интерфейса.
+- **Чтение сложных документов** — `TXT`/`MD` (UTF-8, UTF-16, CP1251 с отсевом бинарных файлов), `PDF` с текстовым слоем (до 100 страниц) и `DOCX` (абзацы, колонтитулы, таблицы, вложенные таблицы и текстовые блоки).
+- **Отмена долгих задач и реальный прогресс** — индексацию или перенос можно остановить в любой момент кнопкой «Отменить».
 
 ---
 
-## Installation
+## Быстрый старт
 
-### Requirements
+### Windows
 
-- **Rust** 1.85 or newer (Rust 2024 edition)
-- **Cargo** package manager
+**Готовая сборка:** запустите `TyrDesktop.exe` двойным щелчком (включает Qt, парсеры и модель TF-IDF).
 
-### From Source
-
-```bash
-# Clone the repository
-git clone https://github.com/Nurysso/tyr.git
-cd tyr
-
-# Build and install using the Makefile
-make install
-```
-
-Or build manually with Cargo:
-
-```bash
-cargo install --path .
-```
-
-### Linux / macOS One-Liner
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Nurysso/tyr/main/install.sh | bash
-```
-
-### Windows (PowerShell)
+**Запуск из исходников:**
+1. Установите [Python 3.12+ (64-bit)](https://www.python.org/downloads/) или [uv](https://docs.astral.sh/uv/).
+2. Откройте `desktop\run.cmd` двойным кликом или выполните в PowerShell:
 
 ```powershell
-Invoke-WebRequest -Uri "https://raw.githubusercontent.com/Nurysso/tyr/main/install.ps1" -OutFile "install.ps1"
-.\install.ps1
+cd desktop
+.\run.cmd
 ```
 
----
+При первом запуске скрипт сам создаст окружение `.venv` и установит зависимости.
 
-## Usage
-
-### Command Syntax
+### Linux
 
 ```bash
-tyr [OPTIONS] [DIRECTORY]
+cd desktop
+uv sync --frozen
+./run.sh
 ```
 
-If `[DIRECTORY]` is omitted, Tyr targets the current working directory.
+Для установки ярлыка в меню приложений (без `root`):
+```bash
+python3 desktop/install_linux.py
+```
 
-### Common Commands
+### Подключение нейросети E5 (опционально)
+
+По умолчанию используется быстрый оффлайн TF-IDF. Чтобы включить семантический поиск и рекомендации на базе `intfloat/multilingual-e5-small` (CPU):
+
+```powershell
+# Windows (с uv)
+cd desktop
+uv sync --extra dev --extra semantic --frozen
+
+# или через pip внутри .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[semantic]"
+```
+
+---
+
+## Проверка на демо-данных
+
+Чтобы безопасно опробовать приложение без ваших личных файлов, сгенерируйте синтетический набор документов («Базы данных», «Поездки», «Покупки» + папка «Новые файлы»):
+
+```powershell
+# Windows (PowerShell из папки desktop)
+.\.venv\Scripts\python.exe -m tyr_desktop.demo demo-data
+.\run.cmd --state .\demo-data\demo-state.sqlite3
+```
 
 ```bash
-# 1. Organize by category (extension mode)
-tyr -c ~/Downloads
-
-# 2. Group similar filenames together
-tyr -f ~/Documents/Projects
-
-# 3. Intelligent ML-based topic clustering (content + filename)
-tyr -i ~/Research/Notes
-
-# 4. Headless execution (no TUI)
-tyr -c -nui ~/Downloads
-tyr -f -nui ~/Pictures/Exports
-tyr -i -nui ~/Notes
-
-# 5. Show help or version
-tyr --help
-tyr --version
+# Linux (из папки desktop)
+uv run python -m tyr_desktop.demo demo-data
+./run.sh --state "$PWD/demo-data/demo-state.sqlite3"
 ```
 
 ---
 
-## Interactive TUI Controls
+## Как работает ML
 
-### Categorize Mode (`tyr -c`)
+| Компонент | Реализация |
+| :--- | :--- |
+| **Базовый режим (оффлайн)** | `FeatureUnion` из символьных `char_wb` (3–5-грамм) и словесных (1–2-грамм) TF-IDF с `sublinear_tf=True`, `max_df=0.95` (на корпусах от 10 файлов) и очищенными токенами имени файла. |
+| **Семантический режим (E5)** | `intfloat/multilingual-e5-small` на CPU с разбиением длинных документов на перекрывающиеся фрагменты (до 8 чанков по ~1600 символов), батчевым кодированием и кэшированием эмбеддингов в SQLite. |
+| **Ранжирование папок** | Комбинация сглаженного топ-3 сходства примеров и косинусного сходства с L2-нормализованным **центроидом папки** — исключает искусственный перекос в пользу папок из 1 файла. |
+| **Обучение от пользователя** | Подтверждённое решение пользователя имеет приоритет для точного совпадения (`SHA-256`). Дубликаты не накручивают вес, а конфликтующие копии исключаются. При отмене перемещения можно сразу забыть ошибочную метку. |
+| **Оценка качества** | `python -m tyr_desktop.evaluate manifest.json [--semantic] [--sweep]` считает `accuracy`, `macro-F1`, `top-3`, `coverage` и `accepted_accuracy` (точность на автоматически предложенных файлах), с защитой от утечки дубликатов между `train` и `test`. |
 
-| Key         | Action                                                     |
-| :---------- | :--------------------------------------------------------- |
-| `s`         | **Start** organizing files into category folders           |
-| `d`         | **Dry run** (preview planned moves without touching files) |
-| `s`         | After a dry run: **apply** the previewed moves             |
-| `q` / `Esc` | **Quit** the application                                   |
-
-### Filename Similarity Mode (`tyr -f`)
-
-| Key                   | Action                                                                    |
-| :-------------------- | :------------------------------------------------------------------------ |
-| `a`                   | **Analyze** directory and compute similarity groups                       |
-| `s`                   | **Organize** and move files into discovered groups                        |
-| `k`                   | **Toggle skip destination** (route unmatched single files to `tyr-skip/`) |
-| `↑` / `↓`             | **Select** a group (its files show on the right) / scroll lists           |
-| `PageUp` / `PageDown` | **Fast scroll** by 10 items                                               |
-| `q` / `Esc`           | **Quit** the application                                                  |
-
-### Intelligent ML Mode (`tyr -i`)
-
-| Key         | Action                                                |
-| :---------- | :---------------------------------------------------- |
-| `s`         | **Start** feature extraction and K-Means++ clustering |
-| `d`         | **Dry run** preview of operations (stays on screen)   |
-| `m`         | **Move** files into suggested cluster directories     |
-| `q` / `Esc` | **Quit** the application                              |
+Подробное техническое описание desktop-модуля: [desktop/README.md](desktop/README.md).
 
 ---
 
-## Example Walkthrough
+## Безопасность данных и файлов
 
-### 1. Extension Categorization (`tyr -c`)
+- **Ничего не перемещается автоматически** — перед каждым переносом показывается список файлов и целевых папок.
+- **Целостность и защита от перезаписи** — перед и после копирования проверяется `SHA-256`, межтомный перенос идёт через временный файл с `fsync`, при конфликте имён подбирается свободное имя `файл (1).ext`.
+- **Восстановление после сбоев** — журнал операций записывается в SQLite до начала переноса; при перезапуске после прерывания незавершённые операции безопасно сверяются с диском (без падений на заблокированных файлах).
+- **Локальное хранение** — база состояния хранится в `%LOCALAPPDATA%\tyr-desktop\state.sqlite3` (Windows) или `~/.local/share/tyr-desktop/state.sqlite3` с правами `0600` (Linux).
 
-**Before:**
+---
 
-```
-Downloads/
-├── invoice_2026.pdf
-├── project_mockup.png
-├── presentation.pptx
-├── main.rs
-├── track01.flac
-└── dataset.csv
-```
+## Тестирование и сборка
 
-**After `tyr -c ~/Downloads`:**
-
-```
-Downloads/
-├── Documents/
-│   └── invoice_2026.pdf
-├── Images/
-│   └── project_mockup.png
-├── Presentations/
-│   └── presentation.pptx
-├── Code/
-│   └── main.rs
-├── Music/
-│   └── track01.flac
-└── Spreadsheets/
-    └── dataset.csv
+### Запуск тестов (Desktop)
+```powershell
+cd desktop
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
-### 2. Filename Similarity (`tyr -f`)
-
-**Before:**
-
+### Сборка `TyrDesktop.exe` (Windows)
+```powershell
+cd desktop
+.\.venv\Scripts\python.exe -m pip install pyinstaller
+.\.venv\Scripts\python.exe -m PyInstaller --noconfirm TyrDesktop.spec
 ```
-Downloads/
-├── report_v1.pdf
-├── report_v2.pdf
-├── report_final.docx
-├── report_signed_scan.jpg
-├── vacation_beach_01.jpg
-├── vacation_beach_02.jpg
-└── unrelated_note.txt
-```
+Готовый файл появится в `desktop/dist/TyrDesktop.exe`.
 
-**After `tyr -f ~/Downloads`:**
+---
 
-```
-Downloads/
-├── Report/
-│   ├── report_v1.pdf
-│   ├── report_v2.pdf
-│   ├── report_final.docx
-│   └── report_signed_scan.jpg
-├── VacationBeach/
-│   ├── vacation_beach_01.jpg
-│   └── vacation_beach_02.jpg
-└── unrelated_note.txt           # Remains in place or moved to tyr-skip/ (if [k] toggled)
+## Структура репозитория
+
+```text
+myr-desktop/
+├── desktop/                     # Qt/PySide6 приложение «Личный порядок»
+│   ├── tyr_desktop/
+│   │   ├── core.py              # Парсинг документов, SQLite, ML (TF-IDF / E5), безопасные переносы
+│   │   ├── app.py               # Главное окно Qt, вкладки, фоновые задачи с отменой
+│   │   ├── dialogs.py           # Диалоги подтверждения, отмены и управления памятью/кэшем
+│   │   ├── styles.py            # Кроссплатформенная тема интерфейса
+│   │   ├── demo.py              # Генератор безопасных синтетических данных
+│   │   └── evaluate.py          # Оценка качества ML и калибровка порогов (--sweep)
+│   ├── tests/                   # 29 автотестов (core, Qt UX, Windows FS, evaluate)
+│   ├── run.cmd / run.sh         # Лаунчеры для Windows и Linux
+│   └── TyrDesktop.spec          # Спецификация сборки Windows EXE
+├── src/                         # Исходный Rust CLI/TUI органайзер Tyr
+│   ├── main.rs
+│   └── organizer/               # categorise, filename, intelligent, tui, utils
+├── docs/                        # Документация алгоритмов Rust CLI
+└── .github/workflows/           # CI (pytest, ruff, cargo test/clippy) и релизные сборки
 ```
 
 ---
 
-## Configuration
+## Исходный Rust CLI (`tyr`)
 
-Tyr automatically creates a configuration file on its first run at:
+В репозитории также сохранён и обновлён консольный/TUI-органайзер **Tyr** на Rust 2024 (требуется **Rust 1.85+**):
 
-- **Linux/macOS:** `~/.config/tyr/tyr.toml`
-- **Windows:** `%APPDATA%\tyr\tyr.toml`
+| Режим | Команда | Описание |
+| :--- | :--- | :--- |
+| **По категориям** | `tyr -c [DIR]` | Сортировка по расширениям из `tyr.toml` с параллельной обработкой (Rayon) |
+| **По схожести имён** | `tyr -f [DIR]` | Группировка похожих имён (Levenshtein + Jaccard, с поддержкой UTF-8/кириллицы) |
+| **Кластеризация ML** | `tyr -i [DIR]` | TF-IDF (с поддержкой Unicode) + 3-граммы имени + K-Means++ |
+| **Без TUI** | `-nui` / `--no-ui` | Автоматический запуск для скриптов, например `tyr -c -nui ~/Downloads` |
 
-### Default `tyr.toml`
-
-```toml
-# Tyr File Organizer Configuration
-batch_size = 100
-log_file = "~/.config/tyr/tyr.log"
-
-# Global skip options across all modes
-skip_patterns = [".DS_Store", "Thumbs.db", ".git", ".gitignore", "desktop.ini", ".localized"]
-skip_hidden_files = true
-
-[similarity_config]
-levenshtein_threshold = 0.7   # Character-level similarity threshold (0.0 - 1.0)
-jaccard_threshold = 0.5       # Token-overlap threshold (0.0 - 1.0)
-levenshtein_weight = 0.6      # Character edit-distance weight
-jaccard_weight = 0.4          # Token overlap weight
-min_similarity_score = 0.65   # Minimum composite score to form a group
-
-[intelligent_config]
-max_lines_to_read = 100          # First N lines of text files sampled for TF-IDF
-min_cluster_size = 2             # Minimum items to form a cluster
-max_clusters = 20                # Upper bound on K-Means clusters
-filename_similarity_weight = 0.3 # Weight for filename n-gram features
-content_similarity_weight = 0.7  # Weight for TF-IDF content vectors
-similarity_threshold = 0.65      # Clustering threshold
-max_iterations = 100             # Max iterations for K-Means convergence
-
-# Category definitions (customize folders & extensions)
-[categories.images]
-extensions = ["jpg", "jpeg", "png", "gif", "bmp", "svg", "webp", "tiff", "ico", "heic", "raw", "cr2", "nef", "orf", "sr2"]
-folder_name = "Images"
-```
-
-### Makefile Convenience Commands
-
+Сборка и проверка Rust CLI:
 ```bash
-make config-edit     # Open tyr.toml in $EDITOR
-make config-path     # Display full configuration file path
-make config-view     # Display configuration contents in terminal
-make config-backup   # Create a timestamped backup of your config
-make config-reset    # Reset config file to factory defaults
+cargo build --release
+cargo test
+cargo clippy --all-targets -- -D warnings
 ```
 
----
-
-## Documentation
-
-For in-depth guides, algorithms, and visual examples, check the `docs/` directory:
-
-- [**docs/features.md**](docs/features.md) — Comprehensive technical breakdown of all features, architecture, and benchmarks.
-- [**docs/filename-engine.md**](docs/filename-engine.md) — Mathematical explanation of the ML algorithms (Levenshtein, Jaccard, TF-IDF, K-Means++).
-- [**docs/smart_grouping.md**](docs/smart_grouping.md) — Visual scenarios, threshold guides, and pattern detection examples.
+Дополнительная документация по CLI: [docs/features.md](docs/features.md), [docs/filename-engine.md](docs/filename-engine.md), [docs/smart_grouping.md](docs/smart_grouping.md).
 
 ---
 
-## Roadmap
+## Лицензия и авторство
 
-- [ ] **Content Hashing & Duplicate Deduplication** — Fast Blake3/SHA-256 hash checks to detect exact duplicate files.
-- [ ] **Date-based Partitioning** — Automatic organization by EXIF photo creation dates or filesystem timestamps (`YYYY/MM/`).
-- [ ] **Undo / Rollback History** — Transactional journal allowing one-key rollback of previous organization runs.
-- [ ] **Daemon / Watch Mode** — Background daemon listening to filesystem events (inotify/fsevents) to organize downloads automatically.
+Проект распространяется под лицензией **GNU General Public License v3.0 or later** ([GPL-3.0-or-later](LICENSE)).
 
----
-
-## Contributing
-
-Contributions are welcome! If you want to add a feature, report a bug, or improve documentation:
-
-1. Fork the repository.
-2. Create your feature branch (`git checkout -b feature/amazing-feature`).
-3. Ensure formatting and clippy lints pass:
-   ```bash
-   make fmt
-   make lint
-   make test
-   ```
-4. Commit your changes and open a Pull Request.
-
----
-
-## License
-
-This project is licensed under the **GNU General Public License v3.0 or later** ([GPL-3.0-or-later](LICENSE)).
-
-Copyright (C) 2026 Dawood Khan (Nurysso) <nurysso@proton.me>.
+- Исходный проект **Tyr** (Rust CLI/TUI): Copyright (C) 2026 Dawood Khan (Nurysso) <nurysso@proton.me>.
+- Расширение **Tyr Desktop («Личный порядок»)**: самостоятельный Python/Qt-модуль в этом репозитории под той же лицензией GPL-3.0-or-later.
