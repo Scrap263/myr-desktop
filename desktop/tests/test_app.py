@@ -9,7 +9,7 @@ from tyr_desktop.core import Store
 
 
 def test_desktop_analysis_and_search(tmp_path):
-    app = QApplication.instance() or QApplication([])
+    _app = QApplication.instance() or QApplication([])
     source, target = tmp_path / "inbox", tmp_path / "sql"
     source.mkdir()
     target.mkdir()

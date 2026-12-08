@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::organizer::tui::{self, App, Flow, Job, Progress};
-use crate::organizer::utils::{LazyDirManager, is_hidden};
+use crate::organizer::utils::{
+    LazyDirManager, is_hidden, resolve_naming_conflict, safe_move,
+};
 use serde::{Deserialize, Serialize};
 
 /// Configuration for intelligent grouping
@@ -235,53 +237,62 @@ fn read_first_n_file_lines(path: &Path, max_lines: usize) -> Result<String, io::
     Ok(lines.join("\n"))
 }
 
-/// Extract features from filename using character n-grams
+/// Extract Unicode-aware character 3-gram hashed features + structural ratios from filename.
 fn extract_filename_features(path: &Path) -> Vec<f64> {
+    const NGRAM_BINS: usize = 64;
+
     let filename = path
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
+    let chars: Vec<char> = filename.chars().collect();
 
-    let mut features = Vec::new();
+    let mut features = vec![0.0_f64; NGRAM_BINS];
+    let padded: Vec<char> = std::iter::once('^')
+        .chain(chars.iter().copied())
+        .chain(std::iter::once('$'))
+        .collect();
 
-    let mut char_freq = vec![0.0; 26];
-    for c in filename.chars() {
-        if c.is_ascii_alphabetic() {
-            let idx = (c as u8 - b'a') as usize;
-            if idx < 26 {
-                char_freq[idx] += 1.0;
-            }
+    for window in padded.windows(3) {
+        let mut hash: u64 = 14695981039346656037;
+        for &ch in window {
+            hash ^= ch as u64;
+            hash = hash.wrapping_mul(1099511628211);
         }
+        features[(hash as usize) % NGRAM_BINS] += 1.0;
     }
 
-    let total: f64 = char_freq.iter().sum();
-    if total > 0.0 {
-        for freq in &mut char_freq {
-            *freq /= total;
-        }
-    }
+    let char_count = chars.len().max(1) as f64;
+    features.push((chars.len() as f64).min(50.0) / 50.0);
 
-    features.extend(char_freq);
-    features.push((filename.len() as f64).min(50.0) / 50.0);
+    let digit_count = chars.iter().filter(|c| c.is_numeric()).count();
+    features.push(digit_count as f64 / char_count);
 
-    let digit_count = filename.chars().filter(|c| c.is_ascii_digit()).count();
-    features.push(digit_count as f64 / filename.len().max(1) as f64);
+    let special_count = chars.iter().filter(|c| !c.is_alphanumeric()).count();
+    features.push(special_count as f64 / char_count);
 
-    let special_count = filename.chars().filter(|c| !c.is_alphanumeric()).count();
-    features.push(special_count as f64 / filename.len().max(1) as f64);
-
+    l2_normalize(&mut features);
     features
+}
+
+fn l2_normalize(vec: &mut [f64]) {
+    let norm = vec.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if norm > 0.0 {
+        for x in vec {
+            *x /= norm;
+        }
+    }
 }
 
 fn word_regex() -> &'static Regex {
     static WORD_RE: OnceLock<Regex> = OnceLock::new();
-    WORD_RE.get_or_init(|| Regex::new(r"[a-zA-Z0-9]+").unwrap())
+    WORD_RE.get_or_init(|| Regex::new(r"[\p{L}\p{N}]+").unwrap())
 }
 
 fn common_word_regex() -> &'static Regex {
     static COMMON_RE: OnceLock<Regex> = OnceLock::new();
-    COMMON_RE.get_or_init(|| Regex::new(r"[a-zA-Z]{3,}").unwrap())
+    COMMON_RE.get_or_init(|| Regex::new(r"\p{L}{3,}").unwrap())
 }
 
 /// Build TF-IDF model from documents.
@@ -358,7 +369,9 @@ fn compute_tfidf_vector(tokens: &[String], model: &TfIdfModel) -> Vec<f64> {
         }
     }
 
-    tf.iter().zip(&model.idf).map(|(t, i)| t * i).collect()
+    let mut vec: Vec<f64> = tf.iter().zip(&model.idf).map(|(t, i)| t * i).collect();
+    l2_normalize(&mut vec);
+    vec
 }
 
 /// Extract features from files
@@ -674,11 +687,10 @@ fn generate_name_from_files(files: &[PathBuf]) -> String {
 
     let words = extract_common_words(&filenames);
     if !words.is_empty() {
-        let mut name = words[0].clone();
-        if let Some(s) = name.get_mut(0..1) {
-            s.make_ascii_uppercase();
+        let mut chars = words[0].chars();
+        if let Some(first) = chars.next() {
+            return first.to_uppercase().chain(chars).collect();
         }
-        return name;
     }
 
     if let Some(ext) = files[0].extension() {
@@ -747,17 +759,6 @@ fn compute_centroid(indices: &[usize], features: &[FileFeatures]) -> Vec<f64> {
     centroid
 }
 
-/// Move a single file, falling back to copy+delete if a plain rename fails
-/// (e.g. EXDEV when the destination is on a different filesystem/mount).
-fn move_file(from: &Path, to: &Path) -> io::Result<()> {
-    if fs::rename(from, to).is_ok() {
-        return Ok(());
-    }
-    fs::copy(from, to)?;
-    fs::remove_file(from)?;
-    Ok(())
-}
-
 /// Move files into their organized groups.
 pub fn move_files_to_groups(
     base_path: &Path,
@@ -796,7 +797,7 @@ pub fn move_files_to_groups(
             }
 
             if !dry_run {
-                let final_dest = match handle_conflict(&dest_path) {
+                let final_dest = match resolve_naming_conflict(&dest_path) {
                     Ok(p) => p,
                     Err(e) => {
                         log.push(format!(
@@ -808,7 +809,7 @@ pub fn move_files_to_groups(
                     }
                 };
 
-                match move_file(file_path, &final_dest) {
+                match safe_move(file_path, &final_dest) {
                     Ok(()) => log.push(format!(
                         "  Moved: {} \u{2192} {}",
                         file_path.display(),
@@ -854,31 +855,6 @@ fn sanitize_dirname(name: &str) -> String {
     }
 }
 
-fn handle_conflict(path: &Path) -> Result<PathBuf, io::Error> {
-    if !path.exists() {
-        return Ok(path.to_path_buf());
-    }
-
-    let parent = path.parent().unwrap_or(Path::new("."));
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = path
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-
-    for i in 1..1000 {
-        let new_path = parent.join(format!("{}_{}{}", stem, i, ext));
-        if !new_path.exists() {
-            return Ok(new_path);
-        }
-    }
-
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "Too many file conflicts",
-    ))
-}
-
 // TUI
 
 enum AppState {
@@ -912,6 +888,10 @@ impl IntelligentTuiApp {
 
     pub fn run(&mut self) -> io::Result<()> {
         tui::run(self)
+    }
+
+    pub fn get_logs(&self) -> Vec<String> {
+        self.log_messages.clone()
     }
 
     fn start_analysis(&mut self) {
@@ -1244,5 +1224,22 @@ impl App for IntelligentTuiApp {
             }
             AppState::Moved(log) => self.draw_moved(f, cols, log),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_text_and_filename_features_are_nonzero() {
+        let tokens = preprocess_text("Договор аренды помещения №12");
+        assert!(tokens.contains(&"договор".to_string()));
+        assert!(tokens.contains(&"аренды".to_string()));
+
+        let v1 = extract_filename_features(Path::new("договор_аренды_1.pdf"));
+        let v2 = extract_filename_features(Path::new("договор_аренды_2.pdf"));
+        let v3 = extract_filename_features(Path::new("билет_поезд.pdf"));
+        assert!(euclidean_distance(&v1, &v2) < euclidean_distance(&v1, &v3));
     }
 }

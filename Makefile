@@ -62,8 +62,8 @@ help:
 	@echo "  make lint         - Run clippy"
 	@echo "  make check        - Check setup"
 	@echo ""
-	@echo "Note: On Windows, consider using build.ps1 instead:"
-	@echo "      .\\build.ps1 [command]"
+	@echo "Note: On Windows, use install.ps1 to install prebuilt releases:"
+	@echo "      .\\install.ps1"
 	@echo ""
 
 # Build release binary
@@ -75,8 +75,8 @@ build:
 # Build and install
 ifeq ($(OS),Windows_NT)
 install:
-	@echo "On Windows, please use PowerShell script instead:"
-	@echo "  .\\build.ps1 install"
+	@echo "On Windows, use PowerShell installer instead:"
+	@echo "  .\\install.ps1"
 	@echo ""
 	@echo "Or install manually:"
 	@echo "  1. Run: make build"
@@ -103,8 +103,7 @@ endif
 # Uninstall
 ifeq ($(OS),Windows_NT)
 uninstall:
-	@echo "On Windows, please use PowerShell script:"
-	@echo "  .\\build.ps1 uninstall"
+	@echo "On Windows, remove $(INSTALL_DIR)\\$(BINARY) manually."
 else
 uninstall:
 	@echo "Uninstalling Tyr..."
@@ -237,7 +236,7 @@ quickstart:
 	@echo ""
 	@echo "3. Or install system-wide:"
 ifeq ($(OS),Windows_NT)
-	@echo "   .\\build.ps1 install"
+	@echo "   .\\install.ps1"
 else
 	@echo "   make install"
 endif

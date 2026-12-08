@@ -102,9 +102,7 @@ extensions = [
   "odt",
   "pages",
   "tex",
-  "md",
-  "epub",
-  "mobi"
+  "md"
 ]
 folder_name = "Documents"
 
@@ -125,10 +123,6 @@ extensions = [
   "gz",
   "bz2",
   "xz",
-  "dmg",
-  "pkg",
-  "deb",
-  "rpm",
   "iso"
 ]
 folder_name = "Archives"

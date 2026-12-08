@@ -9,7 +9,9 @@
 */
 
 use crate::organizer::tui::{self, App, Flow, Job, Progress};
-use crate::organizer::utils::{LazyDirManager, LogLevel, SafeLogger, is_hidden};
+use crate::organizer::utils::{
+    DestinationAllocator, LazyDirManager, LogLevel, SafeLogger, is_hidden, safe_move,
+};
 use ratatui::crossterm::event::KeyCode;
 use ratatui::style::Color;
 use ratatui::{Frame, layout::Constraint, layout::Rect};
@@ -160,8 +162,11 @@ impl FileOrganizerConfig {
     /// Build reverse lookup map: extension -> (category_key, folder_name)
     pub fn build_extension_map(&self) -> HashMap<String, (String, String)> {
         let mut ext_map = HashMap::new();
+        let mut keys: Vec<&String> = self.categories.keys().collect();
+        keys.sort();
 
-        for (category_key, config) in &self.categories {
+        for category_key in keys {
+            let config = &self.categories[category_key];
             let folder_name = config
                 .folder_name
                 .as_ref()
@@ -225,6 +230,7 @@ impl FileOrganizer {
         let files_organized = Arc::new(Mutex::new(0usize));
         let files_skipped = Arc::new(Mutex::new(0usize));
         let files_failed = Arc::new(Mutex::new(0usize));
+        let allocator = DestinationAllocator::new();
 
         entries.par_iter().for_each(|entry| {
             let file_path = entry.path();
@@ -266,7 +272,7 @@ impl FileOrganizer {
             let target_dir = base_path.join(&folder_name);
             let target_path = target_dir.join(filename);
 
-            let final_target = match self.handle_naming_conflict(&target_path) {
+            let final_target = match allocator.reserve(&target_path) {
                 Ok(path) => path,
                 Err(e) => {
                     self.logger.log(
@@ -290,7 +296,7 @@ impl FileOrganizer {
                     return;
                 }
 
-                if let Err(e) = fs::rename(&file_path, &final_target) {
+                if let Err(e) = safe_move(&file_path, &final_target) {
                     self.logger.log(
                         LogLevel::Error,
                         format!("Failed to move: {}", filename),
@@ -334,36 +340,6 @@ impl FileOrganizer {
             .skip_patterns
             .iter()
             .any(|pattern| filename == pattern.as_str() || filename.starts_with(pattern.as_str()))
-    }
-
-    fn handle_naming_conflict(&self, target_path: &Path) -> io::Result<PathBuf> {
-        if !target_path.exists() {
-            return Ok(target_path.to_path_buf());
-        }
-
-        let parent = target_path.parent().unwrap();
-        let stem = target_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file");
-        let extension = target_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!(".{}", e))
-            .unwrap_or_default();
-
-        for i in 1..1000 {
-            let new_name = format!("{}_{}{}", stem, i, extension);
-            let new_path = parent.join(new_name);
-            if !new_path.exists() {
-                return Ok(new_path);
-            }
-        }
-
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "Could not find available filename after 999 attempts",
-        ))
     }
 }
 

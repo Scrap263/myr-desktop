@@ -1,34 +1,75 @@
-"""Linux Qt desktop. All indexing runs off the GUI thread."""
+"""Qt desktop application. All indexing and file operations run off the GUI thread."""
 from __future__ import annotations
 
-import sys
-import uuid
 import html
+import sys
+import threading
+import uuid
 from datetime import datetime, timezone
+from importlib.util import find_spec
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Signal, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QColor, QShortcut, QKeySequence
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QPushButton, QLineEdit, QFileDialog, QListWidget, QTableWidget, QTableWidgetItem,
-    QComboBox, QTextEdit, QTabWidget, QMessageBox, QHeaderView, QCheckBox, QSplitter,
-    QFrame, QStackedWidget, QProgressBar, QDialog, QDialogButtonBox, QListWidgetItem, QStyle)
+from PySide6.QtCore import QObject, QThread, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSplitter,
+    QStackedWidget,
+    QStyle,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
 
-from .core import Store, Recommender, scan, move, undo, training_examples
+from .core import (
+    CancelledError,
+    Recommender,
+    Store,
+    move,
+    scan,
+    training_examples,
+    undo,
+)
+from .dialogs import ConfirmMovesDialog, ConfirmUndoDialog, MemoryManagerDialog
+from .styles import configure_style
 
 
 class Worker(QObject):
     finished = Signal(object)
     failed = Signal(str)
+    cancelled = Signal()
     progress = Signal(str)
+    progress_value = Signal(int, int)
 
-    def __init__(self, function):
+    def __init__(self, function, cancel_event: threading.Event):
         super().__init__()
         self.function = function
+        self.cancel_event = cancel_event
 
     def run(self):
         try:
-            self.finished.emit(self.function(self.progress.emit))
+            result = self.function(self.progress.emit, self.progress_value.emit, self.cancel_event)
+            self.finished.emit(result)
+        except CancelledError:
+            self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -42,14 +83,42 @@ class Window(QMainWindow):
         self.index = None
         self.busy = False
         self.completed_analysis = False
+        self.history_rows = []
+        self._cancel_event: threading.Event | None = None
+
         self.setWindowTitle("Tyr — Личный порядок")
         self.resize(1240, 840)
         self.setMinimumSize(980, 680)
+
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
         layout.setContentsMargins(26, 22, 26, 16)
         layout.setSpacing(16)
+
+        layout.addLayout(self._build_header())
+
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, 1)
+        self.tabs.addTab(self._build_organize_tab(), "Разобрать файлы")
+        self.tabs.addTab(self._build_search_tab(), "Найти документ")
+        self.tabs.addTab(self._build_history_tab(), "История")
+
+        layout.addLayout(self._build_status_bar())
+
+        self.source.textChanged.connect(self.invalidate)
+        self.semantic.toggled.connect(self.invalidate)
+        self.shortcut_search = QShortcut(QKeySequence("Ctrl+F"), self)
+        self.shortcut_search.activated.connect(self.focus_search)
+        self.shortcut_refresh = QShortcut(QKeySequence("F5"), self)
+        self.shortcut_refresh.activated.connect(
+            lambda: self.start_analysis() if self.analyze.isEnabled() and not self.busy else None
+        )
+        self.toggle_settings(True)
+        self.update_setup()
+        self.refresh_history()
+
+    def _build_header(self) -> QHBoxLayout:
         header = QHBoxLayout()
         branding = QVBoxLayout()
         title = QLabel("Личный порядок")
@@ -63,19 +132,22 @@ class Window(QMainWindow):
         badge = QLabel("Обработка на вашем компьютере")
         badge.setObjectName("badge")
         header.addWidget(badge)
-        layout.addLayout(header)
-        self.tabs = QTabWidget()
-        layout.addWidget(self.tabs, 1)
+        return header
+
+    def _build_organize_tab(self) -> QWidget:
         organize = QWidget()
         body = QVBoxLayout(organize)
         body.setContentsMargins(18, 18, 18, 14)
         body.setSpacing(12)
-        self.tabs.addTab(organize, "Разобрать файлы")
 
         context = QHBoxLayout()
         self.context_label = QLabel()
         self.context_label.setObjectName("sectionTitle")
         context.addWidget(self.context_label, 1)
+        self.memory_button = QPushButton("Память и кэш…")
+        self.memory_button.setToolTip("Просмотр запомненных решений и очистка локального кэша")
+        self.memory_button.clicked.connect(self.open_memory_manager)
+        context.addWidget(self.memory_button)
         self.settings_button = QPushButton("Настроить папки")
         self.settings_button.setCheckable(True)
         self.settings_button.setChecked(True)
@@ -83,16 +155,62 @@ class Window(QMainWindow):
         context.addWidget(self.settings_button)
         body.addLayout(context)
 
+        body.addWidget(self._build_settings_panel())
+
+        action_row = QHBoxLayout()
+        self.summary = self.label("PDF, DOCX, TXT и Markdown · до 30 МБ на файл", "muted")
+        self.summary.setWordWrap(True)
+        action_row.addWidget(self.summary, 1)
+        self.analyze = QPushButton("Анализировать файлы")
+        self.analyze.setObjectName("primary")
+        self.analyze.clicked.connect(self.start_analysis)
+        self.analyze.setToolTip("Прочитать документы и предложить папки. Файлы пока остаются на месте.")
+        action_row.addWidget(self.analyze)
+        body.addLayout(action_row)
+
+        self.results_stack = QStackedWidget()
+        self.results_stack.addWidget(self._build_empty_state())
+        self.results_stack.addWidget(self._build_results_page())
+        body.addWidget(self.results_stack, 1)
+
+        self.errors = QLabel("")
+        self.errors.setObjectName("warning")
+        self.errors.setWordWrap(True)
+        self.errors.hide()
+        body.addWidget(self.errors)
+
+        footer = QHBoxLayout()
+        selection_column = QVBoxLayout()
+        self.selection_label = self.label("Файлы остаются на месте до подтверждения", "sectionTitle")
+        selection_column.addWidget(self.selection_label)
+        selection_column.addWidget(self.label(
+            "Любое выполненное перемещение можно найти в истории и отменить.", "muted", wrap=True
+        ))
+        footer.addLayout(selection_column, 1)
+        self.apply = QPushButton("Переместить выбранные")
+        self.apply.setObjectName("primary")
+        self.apply.setEnabled(False)
+        self.apply.clicked.connect(self.apply_moves)
+        footer.addWidget(self.apply)
+        body.addLayout(footer)
+        return organize
+
+    def _build_settings_panel(self) -> QFrame:
         self.settings_panel = QFrame()
         self.settings_panel.setObjectName("settingsPanel")
         settings = QVBoxLayout(self.settings_panel)
         settings.setContentsMargins(16, 14, 16, 14)
         settings.setSpacing(14)
+
         columns = QHBoxLayout()
+        columns.setSpacing(24)
+
         source_column = QVBoxLayout()
         source_column.setSpacing(10)
         source_column.addWidget(self.label("1. Откуда взять новые документы", "sectionTitle"))
-        source_column.addWidget(self.label("Например, папка «Загрузки». Вложенные папки не затрагиваются.", "muted", wrap=True))
+        source_column.addWidget(self.label(
+            "Например, папка «Загрузки». Вложенные папки не затрагиваются.", "muted", wrap=True
+        ))
         self.source = QLineEdit(self.store.get("source", ""))
         self.source.setPlaceholderText("Выберите папку с файлами")
         self.source.setAccessibleName("Папка с новыми документами")
@@ -103,10 +221,13 @@ class Window(QMainWindow):
         source_column.addWidget(choose, 0, Qt.AlignmentFlag.AlignLeft)
         source_column.addStretch()
         columns.addLayout(source_column, 1)
+
         folder_column = QVBoxLayout()
         folder_column.setSpacing(10)
         folder_column.addWidget(self.label("2. Куда раскладывать", "sectionTitle"))
-        folder_column.addWidget(self.label("Добавьте тематические папки. Файлы в них помогут с выбором.", "muted", wrap=True))
+        folder_column.addWidget(self.label(
+            "Добавьте тематические папки. Файлы в них помогут с выбором.", "muted", wrap=True
+        ))
         destination_row = QHBoxLayout()
         self.folders = QListWidget()
         self.folders.setAccessibleName("Папки назначения")
@@ -127,42 +248,47 @@ class Window(QMainWindow):
         destination_row.addLayout(folder_actions)
         folder_column.addLayout(destination_row)
         columns.addLayout(folder_column, 1)
-        columns.setSpacing(24)
         settings.addLayout(columns)
+
         self.semantic = QCheckBox("Искать по смыслу, даже если слова отличаются")
-        self.semantic.setToolTip("Локальная модель E5. При первом включении скачиваются веса; тексты остаются на компьютере. Анализ может идти дольше.")
+        self.semantic.setToolTip(
+            "Локальная модель E5 с кэшем эмбеддингов и чтением по фрагментам. "
+            "При первом включении скачиваются веса; тексты остаются на компьютере."
+        )
+        if find_spec("sentence_transformers") is None:
+            self.semantic.setEnabled(False)
+            self.semantic.setToolTip("Для модели E5 установите приложение из исходников с дополнением semantic.")
         settings.addWidget(self.semantic)
-        body.addWidget(self.settings_panel)
+        return self.settings_panel
 
-        action_row = QHBoxLayout()
-        self.summary = self.label("PDF, DOCX, TXT и Markdown · до 30 МБ на файл", "muted")
-        self.summary.setWordWrap(True)
-        action_row.addWidget(self.summary, 1)
-        self.analyze = QPushButton("Анализировать файлы")
-        self.analyze.setObjectName("primary")
-        self.analyze.clicked.connect(self.start_analysis)
-        self.analyze.setToolTip("Прочитать документы и предложить папки. Файлы пока остаются на месте.")
-        action_row.addWidget(self.analyze)
-        body.addLayout(action_row)
-
-        self.results_stack = QStackedWidget()
+    def _build_empty_state(self) -> QWidget:
         self.empty = QWidget()
         empty_layout = QVBoxLayout(self.empty)
         empty_layout.setContentsMargins(30, 20, 30, 20)
         empty_layout.addStretch()
         self.empty_title = self.label("Начните с двух папок", "emptyTitle")
         self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_text = self.label("Выберите источник и хотя бы одну папку назначения.\nМы предложим, куда положить файлы, а решение останется за вами.", "muted", wrap=True)
+        self.empty_text = self.label(
+            "Выберите источник и хотя бы одну папку назначения.\n"
+            "Мы предложим, куда положить файлы, а решение останется за вами.",
+            "muted", wrap=True,
+        )
         self.empty_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_layout.addWidget(self.empty_title)
         empty_layout.addWidget(self.empty_text)
         empty_layout.addSpacing(14)
-        empty_layout.addWidget(self.label("1. Выберите папки     2. Проверьте предложения     3. Подтвердите перенос", "muted"), 0, Qt.AlignmentFlag.AlignHCenter)
+        empty_layout.addWidget(
+            self.label("1. Выберите папки     2. Проверьте предложения     3. Подтвердите перенос", "muted"),
+            0, Qt.AlignmentFlag.AlignHCenter,
+        )
         empty_layout.addStretch()
-        self.results_stack.addWidget(self.empty)
+        return self.empty
+
+    def _build_results_page(self) -> QWidget:
         results_page = QWidget()
         results_layout = QVBoxLayout(results_page)
         results_layout.setContentsMargins(0, 0, 0, 0)
+
         toolbar = QHBoxLayout()
         self.filter_text = QLineEdit()
         self.filter_text.setPlaceholderText("Найти файл в списке…")
@@ -182,6 +308,7 @@ class Window(QMainWindow):
         toolbar.addWidget(self.select_visible)
         toolbar.addWidget(clear)
         results_layout.addLayout(toolbar)
+
         split = QSplitter(Qt.Orientation.Horizontal)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["", "Документ", "Куда переместить", "Сходство", "Состояние"])
@@ -200,6 +327,7 @@ class Window(QMainWindow):
         self.table.itemChanged.connect(self.update_selection)
         self.table.setAccessibleName("Предложения папок для новых документов")
         split.addWidget(self.table)
+
         detail = QFrame()
         detail.setObjectName("detailPanel")
         detail.setMinimumWidth(270)
@@ -222,32 +350,16 @@ class Window(QMainWindow):
         split.setCollapsible(0, False)
         split.setCollapsible(1, False)
         results_layout.addWidget(split, 1)
-        self.results_stack.addWidget(results_page)
-        body.addWidget(self.results_stack, 1)
+        return results_page
 
-        self.errors = QLabel("")
-        self.errors.setObjectName("warning")
-        self.errors.setWordWrap(True)
-        self.errors.hide()
-        body.addWidget(self.errors)
-        footer = QHBoxLayout()
-        selection_column = QVBoxLayout()
-        self.selection_label = self.label("Файлы остаются на месте до подтверждения", "sectionTitle")
-        selection_column.addWidget(self.selection_label)
-        selection_column.addWidget(self.label("Любое выполненное перемещение можно найти в истории и отменить.", "muted", wrap=True))
-        footer.addLayout(selection_column, 1)
-        self.apply = QPushButton("Переместить выбранные")
-        self.apply.setObjectName("primary")
-        self.apply.setEnabled(False)
-        self.apply.clicked.connect(self.apply_moves)
-        footer.addWidget(self.apply)
-        body.addLayout(footer)
-
+    def _build_search_tab(self) -> QWidget:
         search_page = QWidget()
         search_layout = QVBoxLayout(search_page)
         search_layout.setContentsMargins(22, 22, 22, 22)
         search_layout.addWidget(self.label("Найдите документ, а не его имя", "emptyTitle"))
-        self.search_hint = self.label("Сначала проанализируйте выбранные папки на вкладке «Разобрать файлы».", "muted", wrap=True)
+        self.search_hint = self.label(
+            "Сначала проанализируйте выбранные папки на вкладке «Разобрать файлы».", "muted", wrap=True
+        )
         search_layout.addWidget(self.search_hint)
         search_row = QHBoxLayout()
         self.query = QLineEdit()
@@ -265,15 +377,21 @@ class Window(QMainWindow):
         self.search_results = QListWidget()
         self.search_results.setSpacing(5)
         self.search_results.setWordWrap(True)
-        self.search_results.itemActivated.connect(lambda item: self.open_path(item.data(Qt.ItemDataRole.UserRole)))
+        self.search_results.itemActivated.connect(
+            lambda item: self.open_path(item.data(Qt.ItemDataRole.UserRole))
+        )
         search_layout.addWidget(self.search_results)
-        self.tabs.addTab(search_page, "Найти документ")
+        return search_page
 
+    def _build_history_tab(self) -> QWidget:
         history_page = QWidget()
         history_layout = QVBoxLayout(history_page)
         history_layout.setContentsMargins(22, 22, 22, 22)
         history_layout.addWidget(self.label("Всё можно проверить", "emptyTitle"))
-        self.history_hint = self.label("Здесь появятся выполненные перемещения. Можно вернуть файл в исходную папку.", "muted", wrap=True)
+        self.history_hint = self.label(
+            "Здесь появятся выполненные перемещения. Можно вернуть файл в исходную папку.",
+            "muted", wrap=True,
+        )
         history_layout.addWidget(self.history_hint)
         self.history = QTableWidget(0, 4)
         self.history.setHorizontalHeaderLabels(["Когда", "Документ", "Папка назначения", "Состояние"])
@@ -291,28 +409,25 @@ class Window(QMainWindow):
         self.undo_button.clicked.connect(self.undo_selected)
         self.history.itemSelectionChanged.connect(self.history_selection)
         history_layout.addWidget(self.undo_button, 0, Qt.AlignmentFlag.AlignRight)
-        self.tabs.addTab(history_page, "История")
+        return history_page
 
+    def _build_status_bar(self) -> QHBoxLayout:
         status_row = QHBoxLayout()
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
-        self.progress.setFixedWidth(100)
-        self.progress.setFixedHeight(6)
+        self.progress.setFixedWidth(130)
+        self.progress.setFixedHeight(8)
         self.progress.setTextVisible(False)
         self.progress.hide()
         status_row.addWidget(self.progress)
         self.status = self.label("Ничего не перемещается без вашего подтверждения.", "muted", wrap=True)
         status_row.addWidget(self.status, 1)
-        layout.addLayout(status_row)
-        self.source.textChanged.connect(self.invalidate)
-        self.semantic.toggled.connect(self.invalidate)
-        self.shortcut_search = QShortcut(QKeySequence("Ctrl+F"), self)
-        self.shortcut_search.activated.connect(self.focus_search)
-        self.shortcut_refresh = QShortcut(QKeySequence("F5"), self)
-        self.shortcut_refresh.activated.connect(lambda: self.start_analysis() if self.analyze.isEnabled() and not self.busy else None)
-        self.toggle_settings(True)
-        self.update_setup()
-        self.refresh_history()
+        self.cancel_button = QPushButton("Отменить")
+        self.cancel_button.setObjectName("danger")
+        self.cancel_button.clicked.connect(self.cancel_task)
+        self.cancel_button.hide()
+        status_row.addWidget(self.cancel_button)
+        return status_row
 
     @staticmethod
     def label(text, name, wrap=False):
@@ -332,18 +447,35 @@ class Window(QMainWindow):
             self.settings_panel.setVisible(visible)
         self.settings_button.setText("Свернуть настройки" if visible else "Настроить папки")
 
+    def open_memory_manager(self):
+        if self.busy:
+            return
+        dialog = MemoryManagerDialog(self, self.store)
+        dialog.exec()
+        if dialog.changed:
+            self.status.setText("Память решений обновлена. Нажмите «Обновить список», чтобы пересчитать предложения.")
+
     def update_setup(self):
         source = self.source.text().strip()
         ready = bool(source and Path(source).expanduser().is_dir() and self.folder_paths())
         self.analyze.setEnabled(ready)
-        self.context_label.setText(f"{Path(source).name}  ·  папок назначения: {self.folders.count()}" if source else "Выберите, с чего начать")
+        self.context_label.setText(
+            f"{Path(source).name}  ·  папок назначения: {self.folders.count()}"
+            if source else "Выберите, с чего начать"
+        )
         self.context_label.setToolTip(source)
         if ready:
             self.empty_title.setText("Всё готово к разбору")
-            self.empty_text.setText("Нажмите «Анализировать файлы». Сначала мы покажем предложения.\nНичего не переместится автоматически.")
+            self.empty_text.setText(
+                "Нажмите «Анализировать файлы». Сначала мы покажем предложения.\n"
+                "Ничего не переместится автоматически."
+            )
         else:
             self.empty_title.setText("Начните с двух папок")
-            self.empty_text.setText("Выберите папку новых файлов и хотя бы одну папку назначения.\nУже разложенные документы послужат примерами.")
+            self.empty_text.setText(
+                "Выберите папку новых файлов и хотя бы одну папку назначения.\n"
+                "Уже разложенные документы послужат примерами."
+            )
 
     def focus_search(self):
         if self.busy:
@@ -388,20 +520,35 @@ class Window(QMainWindow):
                 hidden += self.table.isRowHidden(row)
                 missing += not combo or not combo.currentData()
         suffix = f" · скрыто фильтром: {hidden}" if hidden else ""
-        self.selection_label.setText((f"Выбрано файлов: {selected}" + suffix) if selected else "Выберите файлы, которые хотите разложить")
+        self.selection_label.setText(
+            (f"Выбрано файлов: {selected}" + suffix)
+            if selected else "Выберите файлы, которые хотите разложить"
+        )
         if missing:
             self.selection_label.setText(f"Для {missing} выбранных файлов нужно указать папку")
         self.apply.setText(f"Переместить ({selected})" if selected else "Переместить выбранные")
         self.apply.setEnabled(selected > 0 and not missing and not self.busy)
 
-    def folder_changed(self, row):
+    def _row_for_combo(self, combo: QComboBox) -> int:
+        for row in range(self.table.rowCount()):
+            if self.table.cellWidget(row, 2) is combo:
+                return row
+        return -1
+
+    def folder_changed(self, row: int):
+        if row < 0 or row >= self.table.rowCount():
+            return
         combo = self.table.cellWidget(row, 2)
-        self.table.item(row, 0).setCheckState(Qt.CheckState.Checked if combo.currentData() else Qt.CheckState.Unchecked)
+        self.table.item(row, 0).setCheckState(
+            Qt.CheckState.Checked if combo and combo.currentData() else Qt.CheckState.Unchecked
+        )
         self.update_selection()
 
     def history_selection(self):
         row = self.history.currentRow()
-        self.undo_button.setEnabled(0 <= row < len(self.history_rows) and self.history_rows[row][5] == "done" and not self.busy)
+        self.undo_button.setEnabled(
+            0 <= row < len(self.history_rows) and self.history_rows[row][5] == "done" and not self.busy
+        )
 
     def invalidate(self, *_):
         self.completed_analysis = False
@@ -422,7 +569,10 @@ class Window(QMainWindow):
         self.status.setText("Настройки изменились. Нажмите «Анализировать файлы».")
 
     def folder_paths(self):
-        return [self.folders.item(i).data(Qt.ItemDataRole.UserRole) or self.folders.item(i).text() for i in range(self.folders.count())]
+        return [
+            self.folders.item(i).data(Qt.ItemDataRole.UserRole) or self.folders.item(i).text()
+            for i in range(self.folders.count())
+        ]
 
     def choose_source(self):
         path = QFileDialog.getExistingDirectory(self, "Папка с новыми документами", self.source.text())
@@ -431,8 +581,12 @@ class Window(QMainWindow):
 
     def add_folder(self):
         path = QFileDialog.getExistingDirectory(self, "Выберите одну тематическую папку")
-        if path and path not in self.folder_paths():
-            self.add_folder_item(path)
+        if not path:
+            return
+        resolved = str(Path(path).resolve())
+        existing = {str(Path(p).resolve()) for p in self.folder_paths()}
+        if resolved not in existing:
+            self.add_folder_item(resolved)
             self.invalidate()
 
     def remove_folder(self):
@@ -441,33 +595,60 @@ class Window(QMainWindow):
             self.folders.takeItem(row)
             self.invalidate()
 
+    def _update_progress_bar(self, current: int, total: int):
+        if total > 0:
+            self.progress.setRange(0, total)
+            self.progress.setValue(min(current, total))
+        else:
+            self.progress.setRange(0, 0)
+
+    def cancel_task(self):
+        if self._cancel_event is not None and not self._cancel_event.is_set():
+            self._cancel_event.set()
+            self.cancel_button.setEnabled(False)
+            self.status.setText("Отменяю операцию…")
+
     def task(self, function, callback):
         if self.busy:
             return
         self.busy = True
+        self._cancel_event = threading.Event()
         self.tabs.setEnabled(False)
+        self.progress.setRange(0, 0)
         self.progress.show()
+        self.cancel_button.setEnabled(True)
+        self.cancel_button.show()
+
         self.thread = QThread(self)
-        self.worker = Worker(function)
+        self.worker = Worker(function, self._cancel_event)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.status.setText)
+        self.worker.progress_value.connect(self._update_progress_bar)
         self.worker.finished.connect(callback)
         self.worker.failed.connect(self.failure)
+        self.worker.cancelled.connect(self.task_cancelled)
         self.worker.finished.connect(self.thread.quit)
         self.worker.failed.connect(self.thread.quit)
+        self.worker.cancelled.connect(self.thread.quit)
         self.worker.finished.connect(self.worker.deleteLater)
         self.worker.failed.connect(self.worker.deleteLater)
+        self.worker.cancelled.connect(self.worker.deleteLater)
         self.thread.finished.connect(self.finished)
         self.thread.finished.connect(self.thread.deleteLater)
         self.thread.start()
 
     def finished(self):
         self.busy = False
+        self._cancel_event = None
         self.tabs.setEnabled(True)
         self.progress.hide()
+        self.cancel_button.hide()
         self.update_selection()
         self.history_selection()
+
+    def task_cancelled(self):
+        self.status.setText("Операция отменена пользователем.")
 
     def failure(self, message):
         self.status.setText("Не удалось завершить: " + message)
@@ -483,7 +664,10 @@ class Window(QMainWindow):
         if any(not p.is_dir() for p in resolved):
             return self.failure("Одна из папок назначения недоступна")
         all_paths = [source] + resolved
-        if any(a == b or a in b.parents or b in a.parents for i, a in enumerate(all_paths) for b in all_paths[i+1:]):
+        if any(
+            a == b or a in b.parents or b in a.parents
+            for i, a in enumerate(all_paths) for b in all_paths[i + 1:]
+        ):
             return self.failure("Источник и папки назначения должны быть отдельными, не вложенными друг в друга")
         folders = [str(p) for p in resolved]
         self.store.set("source", str(source))
@@ -491,23 +675,45 @@ class Window(QMainWindow):
         semantic = self.semantic.isChecked()
         self.status.setText("Читаю документы…")
 
-        def analyze(progress):
+        def analyze(progress, progress_value, cancel_event):
             examples, errors = [], []
             for folder in folders:
-                progress("Индексирую: " + folder)
-                docs, issues = scan(self.store, Path(folder), recursive=True, label=folder)
+                folder_name = Path(folder).name
+                progress(f"Индексирую: {folder_name}")
+                docs, issues = scan(
+                    self.store, Path(folder), recursive=True, label=folder,
+                    cancel_event=cancel_event,
+                    progress_cb=lambda cur, tot, _p, fn=folder_name: (
+                        progress_value(cur, tot),
+                        progress(f"Индексирую {fn}: {cur}/{tot}"),
+                    ),
+                )
                 examples.extend(docs)
                 errors.extend(issues)
+            if cancel_event.is_set():
+                raise CancelledError()
             # One content hash = one training example; explicit feedback takes precedence.
             unique = training_examples(examples, self.store.examples(folders))
             progress("Читаю новые файлы…")
-            docs, issues = scan(self.store, source)
+            docs, issues = scan(
+                self.store, source, cancel_event=cancel_event,
+                progress_cb=lambda cur, tot, _p: (
+                    progress_value(cur, tot),
+                    progress(f"Читаю новые файлы: {cur}/{tot}"),
+                ),
+            )
             errors.extend(issues)
+            if cancel_event.is_set():
+                raise CancelledError()
+            progress_value(0, 0)
             progress("Вычисляю рекомендации…")
-            model = Recommender(unique, semantic)
-            results = [model.recommend(doc) for doc in docs]
+            model = Recommender(unique, semantic, store=self.store)
+            results = model.recommend_batch(docs)
             search_docs = [d for d in examples if Path(d.path).is_file()] + docs
-            search_model = Recommender(search_docs, semantic)
+            # Reuse cached embeddings/vectors so E5 never encodes the corpus twice.
+            search_model = Recommender(
+                search_docs, semantic, store=self.store, vector_cache=model.vector_cache
+            )
             return docs, results, errors, search_model, folders
 
         self.task(analyze, self.analysis_ready)
@@ -519,7 +725,9 @@ class Window(QMainWindow):
         self.table.setRowCount(len(self.documents))
         for row, (doc, recommendation) in enumerate(zip(self.documents, self.results)):
             check = QTableWidgetItem()
-            check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable)
+            check.setFlags(
+                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable
+            )
             check.setCheckState(Qt.CheckState.Unchecked)
             check.setToolTip("Выбрать для перемещения")
             check.setData(Qt.ItemDataRole.AccessibleTextRole, "Выбрать " + Path(doc.path).name)
@@ -534,11 +742,13 @@ class Window(QMainWindow):
                 if sum(Path(f).name == name for f in folders) > 1:
                     name = f"{Path(folder).parent.name} / {name}"
                 combo.addItem(name, folder)
-                combo.setItemData(combo.count()-1, folder, Qt.ItemDataRole.ToolTipRole)
+                combo.setItemData(combo.count() - 1, folder, Qt.ItemDataRole.ToolTipRole)
             if recommendation["folder"] and not recommendation["review"]:
-                combo.setCurrentIndex(combo.findData(recommendation["folder"]))
+                idx = combo.findData(recommendation["folder"])
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
             self.table.setCellWidget(row, 2, combo)
-            combo.activated.connect(lambda _, r=row: self.folder_changed(r))
+            combo.activated.connect(lambda _, c=combo: self.folder_changed(self._row_for_combo(c)))
             self.table.setItem(row, 3, QTableWidgetItem(f'{recommendation["score"]:.3f}'))
             state = QTableWidgetItem("Нужен выбор" if recommendation["review"] else "Предложение")
             state.setForeground(QColor("#945400" if recommendation["review"] else "#24765a"))
@@ -548,20 +758,32 @@ class Window(QMainWindow):
         self.errors.setToolTip("\n".join(errors))
         self.errors.setVisible(bool(errors))
         needs_review = sum(r["review"] for r in self.results)
-        self.summary.setText(f"Файлов: {len(self.documents)}   ·   С предложением: {len(self.documents)-needs_review}   ·   Нужен выбор: {needs_review}")
+        self.summary.setText(
+            f"Файлов: {len(self.documents)}   ·   С предложением: {len(self.documents) - needs_review}"
+            f"   ·   Нужен выбор: {needs_review}"
+        )
         self.results_stack.setCurrentIndex(1 if self.documents else 0)
         self.settings_button.setChecked(False)
         self.analyze.setText("Обновить список")
         if not self.documents:
             self.empty_title.setText("Пока нечего разбирать")
-            self.empty_text.setText("В этой папке не найдено доступных документов.\nПоддерживаются PDF с текстом, DOCX, TXT и Markdown. Сканы пока пропускаются.")
+            self.empty_text.setText(
+                "В этой папке не найдено доступных документов.\n"
+                "Поддерживаются PDF с текстом, DOCX, TXT и Markdown. Сканы пока пропускаются."
+            )
         self.filter_text.clear()
         self.review_filter.setCurrentIndex(0)
         self.filter_rows()
         self.search_button.setEnabled(True)
-        self.search_hint.setText("Ищем по содержимому выбранных папок. Enter или двойной щелчок открывает найденный документ.")
-        self.evidence.setPlainText("Все предложения требуют вашего подтверждения. Измените папку при необходимости и отметьте файлы.")
-        self.status.setText(f"Готово: {len(self.documents)} документов. Новое подтверждённое решение учитывается при следующем анализе.")
+        self.search_hint.setText(
+            "Ищем по содержимому выбранных папок. Enter или двойной щелчок открывает найденный документ."
+        )
+        self.evidence.setPlainText(
+            "Все предложения требуют вашего подтверждения. Измените папку при необходимости и отметьте файлы."
+        )
+        self.status.setText(
+            f"Готово: {len(self.documents)} документов. Новое подтверждённое решение учитывается при следующем анализе."
+        )
         self.refresh_history()
         if self.documents:
             self.table.selectRow(0)
@@ -575,12 +797,21 @@ class Window(QMainWindow):
         self.open_file.setEnabled(Path(doc.path).is_file())
         e = html.escape
         title = "Нужно ваше решение" if result["review"] else "Почему эта папка"
-        explanation = "Убедительного совпадения нет. Выберите папку вручную или оставьте файл на месте." if result["review"] else "В этой папке найдены документы с похожим содержимым."
+        explanation = (
+            "Убедительного совпадения нет. Выберите папку вручную или оставьте файл на месте."
+            if result["review"] else "В этой папке найдены документы с похожим содержимым."
+        )
         content = f"<h3>{title}</h3><p>{explanation}</p>"
         if result["folder"]:
-            content += f"<p><b>{e(Path(result['folder']).name)}</b><br><span style='color:#64748b'>{e(result['folder'])}</span></p>"
+            content += (
+                f"<p><b>{e(Path(result['folder']).name)}</b><br>"
+                f"<span style='color:#64748b'>{e(result['folder'])}</span></p>"
+            )
         content += "<h4>Похожие документы</h4>"
-        content += "".join(f"<p>{e(Path(ex.path).name)}<br><span style='color:#64748b'>Сходство {score:.2f}</span></p>" for score, ex in result["examples"])
+        content += "".join(
+            f"<p>{e(Path(ex.path).name)}<br><span style='color:#64748b'>Сходство {score:.2f}</span></p>"
+            for score, ex in result["examples"]
+        )
         if not result["examples"]:
             content += "<p>Примеров пока нет. Ваш выбор станет первым.</p>"
         content += "<p style='color:#64748b'>Сходство — не вероятность правильного ответа.</p><hr><h4>Начало документа</h4>"
@@ -588,52 +819,30 @@ class Window(QMainWindow):
         self.evidence.setHtml(content)
 
     def apply_moves(self):
-        selected = [(doc, self.table.cellWidget(i, 2).currentData()) for i, doc in enumerate(self.documents)
-                    if self.table.item(i, 0).checkState() == Qt.CheckState.Checked]
+        selected = [
+            (doc, self.table.cellWidget(i, 2).currentData())
+            for i, doc in enumerate(self.documents)
+            if self.table.item(i, 0).checkState() == Qt.CheckState.Checked
+        ]
         selected = [(doc, folder) for doc, folder in selected if folder]
         if not selected:
             return self.failure("Отметьте файлы и выберите для них папки")
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Проверить перемещение")
-        dialog.resize(720, 440)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(22, 22, 22, 22)
-        layout.addWidget(self.label(f"Переместить файлов: {len(selected)}?", "emptyTitle"))
-        layout.addWidget(self.label("Проверьте папки назначения. При совпадении имён файл получит новый номер.", "muted", wrap=True))
-        preview = QTableWidget(len(selected), 2)
-        preview.setHorizontalHeaderLabels(["Документ", "Куда"])
-        preview.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        preview.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        preview.setColumnWidth(0, 230)
-        preview.setTextElideMode(Qt.TextElideMode.ElideMiddle)
-        preview.verticalHeader().hide()
-        preview.verticalHeader().setDefaultSectionSize(62)
-        preview.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        for row, (doc, folder) in enumerate(selected):
-            for col, value in enumerate([Path(doc.path).name, f"{Path(folder).name}\n{folder}"]):
-                item = QTableWidgetItem(value)
-                item.setToolTip(doc.path if col == 0 else folder)
-                preview.setItem(row, col, item)
-        layout.addWidget(preview, 1)
-        layout.addWidget(self.label("После переноса ваш выбор запомнится. Файлы можно вернуть через «Историю».", "muted", wrap=True))
-        buttons = QDialogButtonBox()
-        cancel = buttons.addButton("Вернуться", QDialogButtonBox.ButtonRole.RejectRole)
-        confirm = buttons.addButton("Переместить", QDialogButtonBox.ButtonRole.AcceptRole)
-        confirm.setObjectName("primary")
-        cancel.setDefault(True)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
+
+        dialog = ConfirmMovesDialog(self, selected)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        def apply(progress):
-            batch, errors, moved = str(uuid.uuid4()), [], []
-            for doc, folder in selected:
-                progress("Перемещаю: " + Path(doc.path).name)
+        def apply(progress, progress_value, cancel_event):
+            batch, errors, moved = str(uuid.uuid4()), [], {}
+            total = len(selected)
+            for idx, (doc, folder) in enumerate(selected, start=1):
+                if cancel_event.is_set():
+                    break
+                progress_value(idx, total)
+                progress(f"Перемещаю ({idx}/{total}): {Path(doc.path).name}")
                 try:
-                    move(self.store, doc, folder, batch)
-                    moved.append(doc.path)
+                    destination = move(self.store, doc, folder, batch)
+                    moved[doc.path] = str(destination)
                 except Exception as exc:
                     errors.append(f"{Path(doc.path).name}: {exc}")
             return moved, errors
@@ -642,25 +851,31 @@ class Window(QMainWindow):
 
     def moves_ready(self, result):
         moved, errors = result
+        moved_map = moved if isinstance(moved, dict) else {p: p for p in moved}
         self.table.blockSignals(True)
         for row in reversed(range(len(self.documents))):
-            if self.documents[row].path in moved:
+            if self.documents[row].path in moved_map:
                 self.table.removeRow(row)
                 del self.documents[row]
                 del self.results[row]
-        # Rebind handlers because row indices changed after removing moved files.
-        for row in range(self.table.rowCount()):
-            combo = self.table.cellWidget(row, 2)
-            combo.activated.disconnect()
-            combo.activated.connect(lambda _, r=row: self.folder_changed(r))
         self.table.blockSignals(False)
-        self.index = None
-        self.search_results.clear()
-        self.search_button.setEnabled(False)
-        self.search_hint.setText("Файлы переместились. Обновите список на первой вкладке, чтобы снова искать.")
+
+        if self.index is not None and hasattr(self.index, "update_document_path"):
+            for old_path, new_path in moved_map.items():
+                self.index.update_document_path(old_path, new_path)
+            self.search_results.clear()
+            self.search_hint.setText("Пути в поиске обновлены. Введите запрос, чтобы найти документы.")
+        else:
+            self.index = None
+            self.search_results.clear()
+            self.search_button.setEnabled(False)
+            self.search_hint.setText("Файлы переместились. Обновите список на первой вкладке, чтобы снова искать.")
+
         self.evidence.clear()
         self.open_file.setEnabled(False)
-        self.status.setText(f"Перемещено: {len(moved)}. Осталось в списке: {len(self.documents)}. Отмена доступна в «Истории».")
+        self.status.setText(
+            f"Перемещено: {len(moved_map)}. Осталось в списке: {len(self.documents)}. Отмена доступна в «Истории»."
+        )
         self.errors.setText("\n".join(errors))
         self.errors.setVisible(bool(errors))
         self.summary.setText(f"Осталось разобрать: {len(self.documents)}")
@@ -670,56 +885,92 @@ class Window(QMainWindow):
         if not self.documents:
             self.results_stack.setCurrentIndex(0)
             self.empty_title.setText("Готово. Документы на своих местах")
-            self.empty_text.setText("Все файлы из списка разобраны.\nДобавьте новые документы и нажмите «Обновить список».")
+            self.empty_text.setText(
+                "Все файлы из списка разобраны.\nДобавьте новые документы и нажмите «Обновить список»."
+            )
         elif self.table.rowCount():
             self.table.selectRow(0)
 
     def refresh_history(self):
         self.history_rows = self.store.history()
         self.history.setRowCount(len(self.history_rows))
-        labels = {"done": "Перемещён", "undone": "Отменён", "needs_review": "Нужна ручная проверка",
-                  "cancelled": "Не выполнен", "planned": "В процессе", "undoing": "Отмена в процессе"}
+        labels = {
+            "done": "Перемещён",
+            "undone": "Отменён",
+            "needs_review": "Нужна ручная проверка",
+            "cancelled": "Не выполнен",
+            "planned": "В процессе",
+            "undoing": "Отмена в процессе",
+        }
         for row, (_, _, source, destination, _, status, created) in enumerate(self.history_rows):
-            local = datetime.fromisoformat(created).replace(tzinfo=timezone.utc).astimezone().strftime("%d.%m %H:%M")
-            for col, value in enumerate([local, Path(source).name, Path(destination).parent.name, labels.get(status, status)]):
+            try:
+                local = (
+                    datetime.fromisoformat(created)
+                    .replace(tzinfo=timezone.utc)
+                    .astimezone()
+                    .strftime("%d.%m.%Y %H:%M")
+                )
+            except (TypeError, ValueError):
+                local = str(created or "")
+            for col, value in enumerate([
+                local, Path(source).name, Path(destination).parent.name, labels.get(status, status)
+            ]):
                 item = QTableWidgetItem(value)
                 item.setToolTip(source if col == 1 else destination if col == 2 else value)
                 self.history.setItem(row, col, item)
-        self.history_hint.setText("Выберите выполненное перемещение, чтобы вернуть файл. Полные пути — в подсказках при наведении." if self.history_rows else "Здесь пока пусто. После первого перемещения появится запись, которую можно отменить.")
+        self.history_hint.setText(
+            "Выберите выполненное перемещение, чтобы вернуть файл. Полные пути — в подсказках при наведении."
+            if self.history_rows
+            else "Здесь пока пусто. После первого перемещения появится запись, которую можно отменить."
+        )
         self.history.setVisible(bool(self.history_rows))
         self.history_selection()
 
     def undo_selected(self):
         row = self.history.currentRow()
-        if row < 0:
+        if row < 0 or row >= len(self.history_rows):
             return
-        operation = self.history_rows[row][0]
-        if QMessageBox.question(self, "Отмена", "Вернуть файл в исходную папку?",
-                                defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+        operation, _, source, _, _, _, _ = self.history_rows[row]
+        dialog = ConfirmUndoDialog(self, Path(source).name, str(Path(source).parent))
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        def restore(progress):
+        forget = dialog.forget_feedback
+
+        def restore(progress, _progress_value, _cancel_event):
             progress("Возвращаю файл…")
-            undo(self.store, operation)
-            return None
+            undo(self.store, operation, forget_feedback=forget)
+            return forget
+
         self.task(restore, self.undo_ready)
 
-    def undo_ready(self, _):
+    def undo_ready(self, forgot=False):
         self.invalidate()
         self.refresh_history()
-        self.status.setText("Файл возвращён. Подтверждённая категория сохранена; отмена перемещения не отменяет обучение.")
+        if forgot:
+            self.status.setText("Файл возвращён, запомненная папка удалена из обучения.")
+        else:
+            self.status.setText(
+                "Файл возвращён. Подтверждённая категория сохранена; отмена перемещения не отменяет обучение."
+            )
 
     def search(self):
         if self.index is None or not self.query.text().strip():
             return self.failure("Сначала выполните анализ, затем введите запрос")
         index, query = self.index, self.query.text()
-        self.task(lambda progress: index.search(query), self.search_ready)
+        self.task(lambda _progress, _pv, _ce: index.search(query), self.search_ready)
 
     def search_ready(self, results):
         self.search_results.clear()
-        for score, doc in results:
+        for _score, doc in results:
             self.search_results.addItem(f"{Path(doc.path).name}\n{Path(doc.path).parent}")
-            self.search_results.item(self.search_results.count()-1).setData(Qt.ItemDataRole.UserRole, doc.path)
-        self.search_hint.setText(f"Найдено документов: {len(results)}. Enter или двойной щелчок — открыть." if results else "Ничего не найдено. Попробуйте другую формулировку или несколько слов из документа.")
+            self.search_results.item(self.search_results.count() - 1).setData(
+                Qt.ItemDataRole.UserRole, doc.path
+            )
+        self.search_hint.setText(
+            f"Найдено документов: {len(results)}. Enter или двойной щелчок — открыть."
+            if results
+            else "Ничего не найдено. Попробуйте другую формулировку или несколько слов из документа."
+        )
         self.status.setText(f"Поиск завершён: {len(results)} результатов.")
 
     def open_path(self, path):
@@ -731,65 +982,16 @@ class Window(QMainWindow):
 
     def closeEvent(self, event):
         if self.busy:
-            self.status.setText("Дождитесь завершения операции перед закрытием.")
+            self.cancel_task()
+            self.status.setText("Отменяю текущую операцию перед закрытием…")
             event.ignore()
         else:
             event.accept()
 
 
-def configure_style(app):
-    app.setStyle("Fusion")
-    app.setStyleSheet("""
-      QWidget { font-family: "DejaVu Sans"; font-size: 13px; color: #233448; }
-      QMainWindow { background: #f3f6fa; }
-      QLabel#title { font-size: 28px; font-weight: 700; color: #152b42; }
-      QLabel#muted { color: #5d6e82; font-size: 12px; }
-      QLabel#sectionTitle { font-size: 13px; font-weight: 600; }
-      QLabel#emptyTitle { font-size: 21px; font-weight: 600; color: #203d59; }
-      QLabel#badge { color: #24644e; background: #e5f1eb; padding: 8px 13px; border-radius: 14px; font-size: 12px; }
-      QLabel#warning { color: #805000; background: #fff3da; padding: 10px; border-radius: 6px; }
-      QFrame#settingsPanel { background: #f5f8fc; border: 1px solid #dfe7ef; border-radius: 9px; }
-      QFrame#detailPanel { background: #f5f8fc; border: 1px solid #e0e7ef; border-radius: 8px; }
-      QFrame#detailPanel QTextEdit { background: transparent; border: 0; }
-      QPushButton { min-height: 20px; padding: 8px 13px; border: 1px solid #ced8e3; border-radius: 6px; background: #fff; font-weight: 500; }
-      QPushButton:hover { background: #eaf1fa; border-color: #9eb4cd; }
-      QPushButton:pressed { background: #dce8f7; }
-      QPushButton:disabled { background: #eef1f5; color: #8995a5; border-color: #e1e6ec; }
-      QPushButton:focus { border: 2px solid #367cc4; padding: 7px 12px; }
-      QPushButton#primary { background: #2468ad; color: white; border: 1px solid #2468ad; }
-      QPushButton#primary:hover { background: #1b5794; }
-      QPushButton#primary:disabled { background: #dde6ef; color: #687b91; border-color: #dde6ef; }
-      QPushButton#primary:focus { border: 2px solid #112f50; }
-      QLineEdit { background: #fff; border: 1px solid #ced8e3; border-radius: 6px; padding: 9px; min-height: 18px; selection-background-color: #2468ad; }
-      QLineEdit:focus { border: 2px solid #367cc4; padding: 8px; }
-      QComboBox { background: #fff; border: 1px solid #ced8e3; border-radius: 5px; padding: 7px 10px; min-height: 18px; }
-      QComboBox:focus { border: 2px solid #367cc4; padding: 6px 9px; }
-      QComboBox QAbstractItemView { background: white; selection-background-color: #e4effb; selection-color: #163f67; }
-      QTableWidget { background: white; alternate-background-color: #fafbfd; border: 1px solid #e0e7ef; border-radius: 6px; gridline-color: #edf1f6; selection-background-color: #e4effb; selection-color: #183e64; }
-      QTableWidget::item { padding: 8px; border-bottom: 1px solid #edf1f6; }
-      QTableWidget::item:selected { background: #e4effb; color: #183e64; }
-      QHeaderView::section { background: #f5f8fc; color: #627185; padding: 10px 6px; border: 0; border-bottom: 1px solid #e0e7ef; font-size: 12px; font-weight: 500; }
-      QListWidget { background: white; border: 1px solid #dbe3ec; border-radius: 6px; padding: 5px; }
-      QListWidget::item { padding: 5px; border-radius: 4px; }
-      QListWidget::item:selected { background: #e4effb; color: #183e64; }
-      QTextEdit { border: 1px solid #dbe3ec; border-radius: 6px; padding: 5px; }
-      QTabWidget::pane { border: 1px solid #dce4ee; border-radius: 10px; background: white; top: -1px; }
-      QTabBar::tab { background: transparent; color: #627185; padding: 12px 20px; border-bottom: 3px solid transparent; margin-right: 8px; }
-      QTabBar::tab:selected { color: #205e9d; border-bottom: 3px solid #2468ad; font-weight: 600; }
-      QTabBar::tab:hover { color: #205e9d; background: #eaf1fa; }
-      QCheckBox { spacing: 9px; padding-top: 6px; }
-      QCheckBox::indicator { width: 18px; height: 18px; }
-      QSplitter::handle { background: #fff; width: 12px; }
-      QProgressBar { background: #dce8f5; border: 0; border-radius: 3px; }
-      QProgressBar::chunk { background: #2468ad; border-radius: 3px; }
-      QScrollBar:vertical { width: 12px; background: #f5f8fc; }
-      QScrollBar::handle:vertical { background: #bac8d9; min-height: 28px; border-radius: 5px; }
-    """)
-
-
-
 def main():
     import argparse
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--state", type=Path, help="Отдельная база данных, например для демонстрации")
     args = parser.parse_args()

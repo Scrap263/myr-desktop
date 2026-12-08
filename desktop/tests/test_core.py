@@ -1,6 +1,4 @@
 import os
-import sqlite3
-from pathlib import Path
 
 import pytest
 from docx import Document as Word
@@ -43,9 +41,9 @@ def test_move_collision_undo_and_feedback(workspace):
     result = move(store, doc, str(target), "batch")
     assert result.name == "отчёт (1).txt"
     assert not file.exists()
-    assert (target / file.name).read_text() == "Не трогать"
+    assert (target / file.name).read_text(encoding="utf-8") == "Не трогать"
     undo(store, store.history()[0][0])
-    assert file.read_text() == "Новый отчёт"
+    assert file.read_text(encoding="utf-8") == "Новый отчёт"
     assert not result.exists()
     assert store.history()[0][5] == "undone"
     assert len(store.examples([str(target)])) == 1
@@ -151,7 +149,12 @@ def test_docx_tables_text_and_empty_pdf(workspace):
 def test_scan_skips_symlinks_and_reports_unreadable(workspace):
     store, source, target = workspace
     (target / "private.txt").write_text("external")
-    (source / "link.txt").symlink_to(target / "private.txt")
+    try:
+        (source / "link.txt").symlink_to(target / "private.txt")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Creating symlinks requires Windows Developer Mode or a privilege")
+        raise
     (source / "broken.pdf").write_bytes(b"not a PDF")
     docs, errors = scan(store, source)
     assert not docs and len(errors) == 2
@@ -188,3 +191,106 @@ def test_conflicting_duplicates_require_explicit_feedback():
     examples = training_examples([a, b], [corrected])
     assert len(examples) == 1
     assert Recommender(examples).recommend(a)["folder"] == "B"
+
+
+def test_utf16_and_binary_txt_handling(workspace):
+    _, source, _ = workspace
+    utf16_file = source / "notes.txt"
+    utf16_file.write_bytes("Договор аренды помещения".encode("utf-16"))
+    assert "Договор аренды" in extract(utf16_file)
+
+    binary_file = source / "fake.txt"
+    binary_file.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00")
+    with pytest.raises(ValueError, match="бинарный"):
+        extract(binary_file)
+
+
+def test_docx_header_and_nested_table_extraction(workspace):
+    _, source, _ = workspace
+    word = Word()
+    word.sections[0].header.paragraphs[0].text = "ООО Ромашка — Бухгалтерия"
+    word.add_paragraph("Акт выполненных работ")
+    path = source / "act.docx"
+    word.save(path)
+    text = extract(path)
+    assert "ООО Ромашка" in text and "Акт выполненных работ" in text
+
+
+def test_recover_survives_unreadable_file(workspace, monkeypatch):
+    store, source, target = workspace
+    a, b = source / "locked.txt", target / "locked.txt"
+    a.write_text("secret", encoding="utf-8")
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO moves(id,batch,source,destination,digest,status) VALUES (?,?,?,?,?,?)",
+            ("op-locked", "b", str(a), str(b), fingerprint(a), "planned"),
+        )
+
+    def broken_fingerprint(_path):
+        raise PermissionError("locked by Word")
+
+    monkeypatch.setattr("tyr_desktop.core.fingerprint", broken_fingerprint)
+    store.recover()
+    assert store.history()[0][5] == "needs_review"
+
+
+def test_undo_can_forget_feedback(workspace):
+    store, source, target = workspace
+    file = source / "mistake.txt"
+    file.write_text("Случайный перенос", encoding="utf-8")
+    doc = store.document(file)
+    move(store, doc, str(target), "batch")
+    assert len(store.examples([str(target)])) == 1
+    undo(store, store.history()[0][0], forget_feedback=True)
+    assert store.examples([str(target)]) == []
+
+
+def test_embedding_cache_and_cache_pruning(workspace):
+    import numpy as np
+
+    store, source, _ = workspace
+    file = source / "temp.txt"
+    file.write_text("Временный документ для проверки кэша", encoding="utf-8")
+    doc = store.document(file)
+    vec = np.array([0.6, 0.8], dtype=np.float32)
+    store.save_embeddings({doc.digest: vec}, "test-model")
+    loaded = store.get_embeddings([doc.digest], "test-model")
+    assert np.allclose(loaded[doc.digest], vec)
+    file.unlink()
+    assert store.prune_cache() == 1
+    assert store.get_embeddings([doc.digest], "test-model") == {}
+
+
+def test_scan_cancellation(workspace):
+    import threading
+    from tyr_desktop.core import CancelledError
+
+    store, source, _ = workspace
+    (source / "a.txt").write_text("текст", encoding="utf-8")
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(CancelledError):
+        scan(store, source, cancel_event=cancel)
+
+
+def test_filename_signal_and_in_place_path_update(workspace):
+    store, source, _ = workspace
+    travel = source.parent / "travel"
+    tax = source.parent / "tax"
+    travel.mkdir()
+    tax.mkdir()
+    (travel / "билет_поезд_москва.txt").write_text("Дата 12.05.2026 сумма 3500", encoding="utf-8")
+    (tax / "налог_декларация.txt").write_text("Дата 12.05.2026 сумма 3500", encoding="utf-8")
+    incoming = source / "билет_поезд_казань.txt"
+    incoming.write_text("Дата 15.05.2026 сумма 4100", encoding="utf-8")
+
+    examples = scan(store, travel, label=str(travel))[0] + scan(store, tax, label=str(tax))[0]
+    doc = store.document(incoming)
+    model = Recommender(examples)
+    rec = model.recommend_batch([doc])[0]
+    assert rec["folder"] == str(travel)
+
+    search_idx = Recommender(examples + [doc])
+    new_path = str(travel / incoming.name)
+    search_idx.update_document_path(doc.path, new_path)
+    assert any(d.path == new_path for d in search_idx.examples)

@@ -406,37 +406,24 @@ fn print_version() {
     );
 }
 
-/// The first positional argument that isn't `-nui`/`--no-ui`, or the
-/// current directory if none was given.
-// fn resolve_target_dir(args: &[String]) -> std::io::Result<PathBuf> {
-//     let path_arg = args
-//         .iter()
-//         .skip(2)
-//         .find(|a| a.as_str() != "-nui" && a.as_str() != "--no-ui");
-//     match path_arg {
-//         Some(path) => Ok(PathBuf::from(path)),
-//         None => env::current_dir(),
-//     }
-// }
+/// Normalize documented `-nui` single-dash flag into `--no-ui` for clap.
+fn normalize_args() -> Vec<String> {
+    env::args()
+        .map(|arg| {
+            if arg == "-nui" {
+                "--no-ui".to_string()
+            } else {
+                arg
+            }
+        })
+        .collect()
+}
 
 fn exit_with_error(tyr_config: &TyrConfig, message: String) -> ! {
     eprintln!("\u{2717} Error: {message}");
     log_to_file(&tyr_config.log_file, &message);
     process::exit(1);
 }
-
-// fn require_dir(args: &[String], tyr_config: &TyrConfig) -> PathBuf {
-//     let target_dir = resolve_target_dir(args).unwrap_or_else(|e| {
-//         exit_with_error(tyr_config, format!("Could not get current directory: {e}"))
-//     });
-//     if !target_dir.exists() {
-//         exit_with_error(
-//             tyr_config,
-//             format!("Directory does not exist: {}", target_dir.display()),
-//         );
-//     }
-//     target_dir
-// }
 
 fn run_categorize_mode(
     target_dir: PathBuf,
@@ -532,6 +519,9 @@ fn run_intelligent_mode(
     );
     let mut app = IntelligentTuiApp::new(intelligent_config, target_dir);
     let result = if no_ui { app.auto_analyze() } else { app.run() };
+    for line in app.get_logs() {
+        log_to_file(&tyr_config.log_file, &line);
+    }
     log_result(&tyr_config.log_file, &result, "Intelligent analysis");
     result
 }
@@ -549,45 +539,9 @@ fn log_result(log_file: &Option<String>, result: &std::io::Result<()>, label: &s
     }
 }
 
-// fn dispatch(
-//     mode: &str,
-//     args: &[String],
-//     tyr_config: &TyrConfig,
-//     no_ui: bool,
-// ) -> std::io::Result<()> {
-//     match mode {
-//         "-h" | "--help" => {
-//             print_help();
-//             process::exit(0);
-//         }
-//         "-c" | "--categorize" => {
-//             run_categorize_mode(require_dir(args, tyr_config), tyr_config, no_ui)
-//         }
-//         "-f" | "--filename" => run_filename_mode(require_dir(args, tyr_config), tyr_config, no_ui),
-//         "-i" | "--intelligent" => {
-//             run_intelligent_mode(require_dir(args, tyr_config), tyr_config, no_ui)
-//         }
-//         "-nui" | "--no-ui" => {
-//             eprintln!("\u{2717} Error: -nui flag must be used with -c, -f, or -i mode");
-//             eprintln!(
-//                 "\nExamples:\n  tyr -c -nui /path/to/folder\n  tyr -f -nui /path/to/folder\n  tyr -i -nui /path/to/folder"
-//             );
-//             process::exit(1);
-//         }
-//         "-v" | "--version" => {
-//             print_version();
-//             Ok(())
-//         }
-//         other => exit_with_error(
-//             tyr_config,
-//             format!("Unknown option '{other}'\n\nRun 'tyr --help' for usage information"),
-//         ),
-//     }
-// }
-
 fn main() {
     let tyr_config = load_tyr_config();
-    let cli = Args::parse();
+    let cli = Args::parse_from(normalize_args());
 
     if cli.help {
         print_help();
@@ -676,7 +630,7 @@ extensions = ["mp3", "wav", "flac", "aac", "ogg", "wma", "m4a", "opus", "aiff", 
 folder_name = "Music"
 
 [categories.documents]
-extensions = ["pdf", "doc", "docx", "txt", "rtf", "odt", "pages", "tex", "md", "epub", "mobi"]
+extensions = ["pdf", "doc", "docx", "txt", "rtf", "odt", "pages", "tex", "md"]
 folder_name = "Documents"
 
 [categories.spreadsheets]
@@ -688,7 +642,7 @@ extensions = ["ppt", "pptx", "odp", "key"]
 folder_name = "Presentations"
 
 [categories.archives]
-extensions = ["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "dmg", "pkg", "deb", "rpm", "iso"]
+extensions = ["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso"]
 folder_name = "Archives"
 
 [categories.code]

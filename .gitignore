@@ -9,3 +9,5 @@ desktop/*.egg-info/
 **/.pytest_cache/
 desktop/demo-data/
 desktop/artifacts/
+desktop/build/
+desktop/dist/

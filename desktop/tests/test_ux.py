@@ -11,7 +11,7 @@ from tyr_desktop.core import Store, scan, undo
 
 @pytest.fixture
 def window(tmp_path):
-    app = QApplication.instance() or QApplication([])
+    _app = QApplication.instance() or QApplication([])
     source, target = tmp_path / "inbox", tmp_path / "target"
     source.mkdir(); target.mkdir()
     for name in ("known.txt", "uncertain.txt", "later.txt"):

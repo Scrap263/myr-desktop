@@ -2,7 +2,8 @@
 
 # Tyr
 
-**Linux desktop extension:** [Личный порядок — запуск, возможности и проверки](desktop/README.md).
+**Приложение для Windows и Linux:** [Личный порядок — запуск, возможности и проверки](desktop/README.md).
+В Windows откройте `TyrDesktop.exe` из готовой сборки. Для запуска из исходников установите Python 3.12 x64 и откройте `desktop\run.cmd`.
 Отдельное Qt-приложение с рекомендациями пользовательских папок, локальным ML,
 чтением PDF/DOCX/TXT, подтверждением перемещений и журналом отмены.
 Исходный Rust CLI ниже сохранён; desktop-модуль не запускает его как backend.
@@ -12,7 +13,7 @@
 [![Rust](https://img.shields.io/badge/rust-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL3-yellow.svg?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey?style=for-the-badge)](https://github.com/Nurysso/tyr)
-[![Version](https://img.shields.io/badge/version-0.3.1-blue.svg?style=for-the-badge)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-0.4.7-blue.svg?style=for-the-badge)](Cargo.toml)
 
 [Features](#features) · [Modes](#modes-of-operation) · [Installation](#installation) · [Usage](#usage) · [Configuration](#configuration) · [Documentation](#documentation)
 
@@ -61,7 +62,7 @@ Everything runs **100% locally and offline**. No telemetry, no cloud dependencie
 
 ### Requirements
 
-- **Rust** 1.70 or newer (Rust 2024 edition compatible, recommended 1.80+)
+- **Rust** 1.85 or newer (Rust 2024 edition)
 - **Cargo** package manager
 
 ### From Source

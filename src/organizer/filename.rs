@@ -15,7 +15,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::organizer::tui::{self, App, Flow, Job, Progress};
-use crate::organizer::utils::{LazyDirManager, is_hidden};
+use crate::organizer::utils::{
+    LazyDirManager, is_hidden, resolve_naming_conflict, safe_move,
+};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SimilarityConfig {
@@ -159,7 +161,7 @@ pub fn levenshtein_distance(s1: &str, s2: &str) -> usize {
 }
 
 pub fn levenshtein_similarity(s1: &str, s2: &str) -> f64 {
-    let max_len = s1.len().max(s2.len()) as f64;
+    let max_len = s1.chars().count().max(s2.chars().count()) as f64;
     if max_len == 0.0 {
         return 1.0;
     }
@@ -414,26 +416,6 @@ fn remove_number_suffixes(s: &str) -> String {
     result
 }
 
-fn handle_naming_conflict(path: &Path) -> io::Result<PathBuf> {
-    let parent = path.parent().unwrap();
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| format!(".{e}"))
-        .unwrap_or_default();
-
-    (1..1000)
-        .map(|i| parent.join(format!("{stem}_{i}{ext}")))
-        .find(|p| !p.exists())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "Could not find available filename",
-            )
-        })
-}
-
 fn prepare_skip_folder(
     base_path: &Path,
     enabled: bool,
@@ -476,7 +458,17 @@ fn skip_group(
             logger(&format!("Skipped {}: {}", reason.label(), filename));
             if let Some(skip_dir) = skip_folder {
                 let (source, dest) = (base_path.join(filename), skip_dir.join(filename));
-                match fs::rename(&source, &dest) {
+                let final_dest = match resolve_naming_conflict(&dest) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        errors.push(format!("Naming conflict for '{filename}': {e}"));
+                        return SkippedFile {
+                            filename: filename.clone(),
+                            reason,
+                        };
+                    }
+                };
+                match safe_move(&source, &final_dest) {
                     Ok(_) => logger(&format!("Moved to skip folder: {filename}")),
                     Err(e) => {
                         errors.push(format!("Failed to move '{filename}' to skip folder: {e}"))
@@ -512,18 +504,14 @@ fn move_group(
     let mut moved = 0;
     for filename in &group.files {
         let (source, dest) = (base_path.join(filename), target_dir.join(filename));
-        let final_dest = if dest.exists() {
-            match handle_naming_conflict(&dest) {
-                Ok(p) => p,
-                Err(e) => {
-                    errors.push(format!("Naming conflict for '{filename}': {e}"));
-                    continue;
-                }
+        let final_dest = match resolve_naming_conflict(&dest) {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(format!("Naming conflict for '{filename}': {e}"));
+                continue;
             }
-        } else {
-            dest
         };
-        match fs::rename(&source, &final_dest) {
+        match safe_move(&source, &final_dest) {
             Ok(_) => {
                 moved += 1;
                 logger(&format!("Moved: {filename} -> {folder_name}"));
@@ -545,24 +533,13 @@ fn list_files(base_path: &Path, config: &SimilarityConfig) -> io::Result<Vec<Str
         .collect())
 }
 
-pub fn organize_by_similarity(
+pub fn organize_groups(
     base_path: &Path,
+    groups: &[FileGroup],
     config: &SimilarityConfig,
     move_skipped: bool,
     logger: &mut dyn FnMut(&str),
-) -> io::Result<OrganizeResult> {
-    logger(&format!(
-        "Starting organization in: {}",
-        base_path.display()
-    ));
-
-    let filenames = list_files(base_path, config)?;
-    logger(&format!("Found {} files to process", filenames.len()));
-
-    logger("Analyzing file similarities...");
-    let groups = group_similar_files(&filenames, config);
-    logger(&format!("Identified {} file groups", groups.len()));
-
+) -> OrganizeResult {
     let mut result = OrganizeResult::default();
     let dir_manager = LazyDirManager::new();
     let skip_folder = prepare_skip_folder(
@@ -587,7 +564,7 @@ pub fn organize_by_similarity(
             continue;
         }
         let (moved, created) =
-            move_group(&group, base_path, &dir_manager, logger, &mut result.errors);
+            move_group(group, base_path, &dir_manager, logger, &mut result.errors);
         result.files_moved += moved;
         result.folders_created += created;
     }
@@ -596,7 +573,34 @@ pub fn organize_by_similarity(
         "Organization complete: {} files moved, {} folders created, {} files skipped",
         result.files_moved, result.folders_created, result.files_skipped
     ));
-    Ok(result)
+    result
+}
+
+pub fn organize_by_similarity(
+    base_path: &Path,
+    config: &SimilarityConfig,
+    move_skipped: bool,
+    logger: &mut dyn FnMut(&str),
+) -> io::Result<OrganizeResult> {
+    logger(&format!(
+        "Starting organization in: {}",
+        base_path.display()
+    ));
+
+    let filenames = list_files(base_path, config)?;
+    logger(&format!("Found {} files to process", filenames.len()));
+
+    logger("Analyzing file similarities...");
+    let groups = group_similar_files(&filenames, config);
+    logger(&format!("Identified {} file groups", groups.len()));
+
+    Ok(organize_groups(
+        base_path,
+        &groups,
+        config,
+        move_skipped,
+        logger,
+    ))
 }
 
 pub struct FilenameTuiApp {
@@ -659,17 +663,14 @@ impl FilenameTuiApp {
         let base_path = self.base_path.clone();
         let config = self.config.clone();
         let move_skipped = self.move_skipped_to_folder;
+        let groups = self.groups.clone();
         self.state = FilenameAppState::Organizing(Job::spawn(move |tx| {
             let mut log = Vec::new();
             let mut logger = |msg: &str| {
                 log.push(msg.to_string());
                 let _ = tx.send(Progress::Update(msg.to_string()));
             };
-            let result = organize_by_similarity(&base_path, &config, move_skipped, &mut logger)
-                .unwrap_or_else(|e| OrganizeResult {
-                    errors: vec![e.to_string()],
-                    ..Default::default()
-                });
+            let result = organize_groups(&base_path, &groups, &config, move_skipped, &mut logger);
             (result, log)
         }));
     }
@@ -1017,5 +1018,11 @@ mod tests {
         let files = list_files(&dir, &SimilarityConfig::default()).unwrap();
         assert_eq!(files, vec!["report_1.pdf".to_string()]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn levenshtein_similarity_handles_utf8_char_lengths() {
+        assert!((levenshtein_similarity("договор", "билет") - 0.0).abs() < 1e-9);
+        assert!((levenshtein_similarity("отчёт_1", "отчёт_2") - (6.0 / 7.0)).abs() < 1e-9);
     }
 }
